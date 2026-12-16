@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# scripts/configure_kconfigs.sh — RODIN-Kernel 6.6 (single-tree & common-tree)
+# scripts/configure_kconfigs.sh — RODIN-Kernel 6.6 (auto-detect single-tree / common-tree)
 set -euo pipefail
 
 ENABLE_NOMOUNT=${ENABLE_NOMOUNT:-false}
 ENABLE_NET_OPTS=${ENABLE_NET_OPTS:-false}
 INTEGRATE_FINASU=${INTEGRATE_FINASU:-true}
 
-# 1. Deteksi root kernel secara otomatis
+# === 1. Deteksi root ===
 if [ -d "kernel_workspace/common" ] && [ -f "kernel_workspace/common/Makefile" ]; then
     KERNEL_ROOT="kernel_workspace/common"
     IS_COMMON=true
@@ -16,11 +16,11 @@ else
 fi
 
 echo "=== Configuring Kconfigs & ABI Neutralization for Kernel 6.6 ==="
-echo ">>> Kernel root terdeteksi: ${KERNEL_ROOT} (IS_COMMON=${IS_COMMON})"
+echo ">>> Kernel root: ${KERNEL_ROOT} (IS_COMMON=${IS_COMMON})"
 
 cd "${KERNEL_ROOT}"
 
-# 2. Kumpulkan fragment custom (jika ada) atau buat dinamis
+# === 2. Kumpulkan fragment ===
 FRAGMENT_SRC=""
 for f in "../tools/custom_combined.fragment" "../../tools/custom_combined.fragment" \
          "../tools/custom.fragment" "../../tools/custom.fragment"; do
@@ -34,16 +34,16 @@ TMP_FRAGMENT="$(mktemp)"
 trap 'rm -f "$TMP_FRAGMENT"' EXIT
 
 if [ -n "$FRAGMENT_SRC" ]; then
-    echo ">>> Menggunakan fragment yang ada: ${FRAGMENT_SRC}"
-    cat "$FRAGMENT_SRC" > "$TMP_FRAGMENT"
+    echo ">>> Using external fragment: ${FRAGMENT_SRC}"
+    cp "$FRAGMENT_SRC" "$TMP_FRAGMENT"
 else
-    echo ">>> Tidak ada fragment eksternal; membuat fragment dinamis..."
+    echo ">>> No external fragment; creating dynamic one"
     : > "$TMP_FRAGMENT"
 fi
 
-# Pastikan konfigurasi FinaSU / SUSFS masuk
+# FinaSU + SUSFS
 if [ "$INTEGRATE_FINASU" = "true" ]; then
-    echo ">>> Menambahkan konfigurasi FinaSU + SUSFS ke fragment..."
+    echo ">>> Appending FinaSU + SUSFS config"
     cat << 'EOF' >> "$TMP_FRAGMENT"
 CONFIG_KSU=y
 CONFIG_KSU_SUSFS=y
@@ -59,16 +59,15 @@ CONFIG_KSU_SUSFS_SUS_MAP=y
 EOF
 fi
 
-# Tambahkan NoMount & Network opts jika diaktifkan
+# NoMount
 if [ "$ENABLE_NOMOUNT" = "true" ]; then
-    echo ">>> Menambahkan konfigurasi NoMount..."
-    cat << 'EOF' >> "$TMP_FRAGMENT"
-CONFIG_NOMOUNT=y
-EOF
+    echo ">>> Appending NoMount config"
+    echo "CONFIG_NOMOUNT=y" >> "$TMP_FRAGMENT"
 fi
 
+# Net opts
 if [ "$ENABLE_NET_OPTS" = "true" ]; then
-    echo ">>> Menambahkan optimasi jaringan (BBR, CAKE, FastOpen, ECN)..."
+    echo ">>> Appending network optimizations"
     cat << 'EOF' >> "$TMP_FRAGMENT"
 CONFIG_TCP_CONG_BBR=y
 CONFIG_TCP_CONG_CAKE=y
@@ -81,7 +80,7 @@ CONFIG_TCP_ECN_FALLBACK=y
 EOF
 fi
 
-# 3. Cari defconfig utama secara lebih luas (termasuk HyperOS/RODIN)
+# === 3. Cari defconfig ===
 DEFCONFIG=""
 for candidate in \
     arch/arm64/configs/rodin_defconfig \
@@ -96,69 +95,66 @@ for candidate in \
     fi
 done
 
-# Fallback: ambil defconfig pertama yang cocok
 if [ -z "$DEFCONFIG" ]; then
     DEFCONFIG=$(find arch/arm64/configs -maxdepth 2 -type f -name '*defconfig' 2>/dev/null | head -n 1 || true)
 fi
 
 if [ -z "$DEFCONFIG" ] || [ ! -f "$DEFCONFIG" ]; then
-    echo "[-] ERROR: Tidak ada defconfig ditemukan di arch/arm64/configs/"
+    echo "[-] ERROR: No defconfig found in arch/arm64/configs/"
     exit 1
 fi
-echo ">>> Defconfig utama: ${DEFCONFIG}"
+echo ">>> Using defconfig: ${DEFCONFIG}"
 
-# 4. Gabungkan isi fragment ke defconfig (aman untuk build.sh / make / Kleaf)
+# === 4. Merge fragment into defconfig (replace existing keys) ===
 while IFS= read -r line || [ -n "$line" ]; do
-    # Lewati komentar/kosong
     [[ "$line" =~ ^[[:space:]]*# ]] && continue
     [[ -z "${line// }" ]] && continue
     key="${line%%=*}"
-    # Hapus definisi lama dengan key yang sama, lalu tambahkan yang baru
+    # Preserve original formatting (do not rewrite config-defined values)
     sed -i "/^${key}=/d" "$DEFCONFIG"
     echo "$line" >> "$DEFCONFIG"
 done < "$TMP_FRAGMENT"
 
-# Pastikan LSM memuat kernelsu (KSU/FinaSU)
+# === 5. Pastikan LSM memuat kernelsu ===
 if ! grep -q 'kernelsu' "$DEFCONFIG"; then
     if grep -q '^CONFIG_LSM=' "$DEFCONFIG"; then
         sed -i 's/^CONFIG_LSM="\(.*\)"/CONFIG_LSM="\1,kernelsu"/' "$DEFCONFIG"
     else
         echo 'CONFIG_LSM="landlock,lockdown,yama,integrity,selinux,bpf,kernelsu"' >> "$DEFCONFIG"
     fi
-    echo "  -> Menambahkan kernelsu ke CONFIG_LSM"
+    echo ">>> Added kernelsu to CONFIG_LSM"
 fi
 
-# Pastikan config wajib KSU/SUSFS/NoMount aktif
+# Wajib aktif
 for req in CONFIG_KALLSYMS CONFIG_KPROBES CONFIG_MODULES; do
     grep -q "^${req}=y" "$DEFCONFIG" || echo "${req}=y" >> "$DEFCONFIG"
 done
 
-# 5. Neutralisasi ABI check & trimming untuk 6.6 (Kleaf/Bazel & build.sh)
-echo ">>> Menetralkan ABI check & trimming untuk 6.6..."
+# === 6. Netralisasi ABI check & trimming ===
+echo ">>> Neutralizing ABI checks & trimming for 6.6..."
 
-# a) build.config.* (build.sh / Kleaf)
-for cfg in build.config.gki.aarch64 build.config.gki.aarch64.* build.config.*; do
+# build.config.*
+for cfg in build.config.gki.aarch64 build.config.gki build.config.rodin build.config.*; do
     [ -f "$cfg" ] || continue
     sed -i 's/^TRIM_NONLISTED_KMI=.*/TRIM_NONLISTED_KMI=n/' "$cfg" 2>/dev/null || true
     sed -i 's/^KMI_SYMBOL_LIST_STRICT_MODE=.*/KMI_SYMBOL_LIST_STRICT_MODE=n/' "$cfg" 2>/dev/null || true
-    sed -i 's/^ABI_DEFINITION=.*/ABI_DEFINITION=/' "$cfg" 2>/dev/null || true
 done
 
-# b) stamp.bzl (Kleaf) — matikan version dirty/trim & ABI
+# stamp.bzl (Kleaf)
 if [ -f "build/kernel/kleaf/impl/stamp.bzl" ]; then
     sed -i "s/stable_scmversion_cmd = _get_status_at_path.*/stable_scmversion_cmd = \"echo -g${OFFICIAL_HASH:-local}\"/g" build/kernel/kleaf/impl/stamp.bzl
     sed -i "s/-maybe-dirty//g" build/kernel/kleaf/impl/stamp.bzl
     echo "  -> Patched stamp.bzl"
 fi
 
-# c) Bazel dictionary / Kleaf config patch (jika ada)
+# kernel.bzl (Kleaf trim flag)
 if [ -f "build/kernel/kleaf/impl/kernel.bzl" ]; then
     sed -i 's/trim_kernel_build=.*/trim_kernel_build = False,/g' build/kernel/kleaf/impl/kernel.bzl 2>/dev/null || true
 fi
 
-# 6. Validasi defconfig akhir
-echo ">>> Ringkasan konfigurasi yang disuntikkan:"
+# === 7. Ringkasan ===
+echo ">>> Injected config summary:"
 grep -E '^(CONFIG_KSU|CONFIG_NOMOUNT|CONFIG_TCP_CONG_BBR|CONFIG_TCP_CONG_CAKE|CONFIG_LSM)=' "$DEFCONFIG" || true
 
-echo ">>> Kconfig berhasil dikonfigurasi untuk Kernel 6.6."
+echo ">>> Kconfig berhasil dikonfigurasi."
 cd - >/dev/null
