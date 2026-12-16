@@ -114,7 +114,7 @@ if [ "$BUILT" = "false" ] && [ -f "kernel_workspace/tools/bazel" ]; then
     cd ..
 fi
 
-# Metode 3: Direct make (LLVM)
+# Method 3: Direct make (LLVM=1)
 if [ "$BUILT" = "false" ]; then
     echo ">>> Method 3: Direct make (LLVM=1)"
     cd "${KERNEL_ROOT}"
@@ -122,6 +122,7 @@ if [ "$BUILT" = "false" ]; then
     export SUBARCH=arm64
     export LLVM=1
     export LLVM_IAS=1
+    export HOSTLD=ld.lld
     export KBUILD_BUILD_TIMESTAMP="$BUILD_TIMESTAMP"
     export KBUILD_BUILD_USER="android-build"
     export KBUILD_BUILD_HOST="github-actions"
