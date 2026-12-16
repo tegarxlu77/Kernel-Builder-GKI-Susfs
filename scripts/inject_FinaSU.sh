@@ -8,7 +8,6 @@ MANAGER_DIR="FinaSU"
 
 cd kernel_workspace
 
-# === 1. Deteksi layout tree ===
 if [ -d "common" ] && [ -f "common/Makefile" ]; then
     TREE_DIR="common"
     IS_COMMON=true
@@ -19,7 +18,6 @@ else
     echo ">>> Detected single-tree (HyperOS / vendor) layout"
 fi
 
-# === 2. Clone FinaSU ===
 echo ">>> 1. Cloning FinaSU (${FINA_BRANCH}) from ${FINA_REPO}..."
 rm -rf "${MANAGER_DIR}"
 if ! git clone -b "${FINA_BRANCH}" --depth=1 "${FINA_REPO}" "${MANAGER_DIR}"; then
@@ -27,13 +25,11 @@ if ! git clone -b "${FINA_BRANCH}" --depth=1 "${FINA_REPO}" "${MANAGER_DIR}"; th
     exit 1
 fi
 
-# === 3. Symlink (hanya untuk common/ layout) ===
 if [ "$IS_COMMON" = "true" ]; then
     ln -sfn "../${MANAGER_DIR}" "${TREE_DIR}/${MANAGER_DIR}"
     echo ">>> Symlinked ${TREE_DIR}/${MANAGER_DIR} -> ../${MANAGER_DIR}"
 fi
 
-# === 4. Jalankan setup.sh atau fallback manual ===
 cd "${TREE_DIR}"
 SETUP_OK=false
 
@@ -61,7 +57,6 @@ elif [ -f "${MANAGER_DIR}/kernel/setup.sh" ]; then
     fi
 fi
 
-# === 5. Fallback manual integration ===
 if [ "$SETUP_OK" = "false" ]; then
     echo ">>> Manual integration: drivers/kernelsu"
     SRC_KERNEL=""
@@ -87,7 +82,6 @@ fi
 
 cd ../..
 
-# === 6. Injeksi sandbox vars (AMAN, tanpa cd paksa) ===
 echo ">>> Locating FinaSU directory for sandbox injection..."
 FINA_REAL_DIR=""
 for candidate in "${MANAGER_DIR}" "KernelSU" "../${MANAGER_DIR}" "../KernelSU"; do
