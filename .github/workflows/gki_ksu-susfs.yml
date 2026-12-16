@@ -79,7 +79,7 @@ on:
         default: false
         
 env:
-  MANIFEST_URL: https://android.googlesource.com/kernel/manifest
+  MANIFEST_URL: https://github.com/tegarxlu77/RODIN-Kernel
   OTA_URL: ${{ inputs.ota_url }}
 
 jobs:
@@ -178,7 +178,7 @@ jobs:
                   "5.10") ANDROID_VER="android12" ;;
                   "5.15") ANDROID_VER="android13" ;;
                   "6.1")  ANDROID_VER="android14" ;;
-                  "6.6")  ANDROID_VER="android15" ;;
+                  "6.6")  ANDROID_VER="hyperos/normal" ;;
                   "6.12") ANDROID_VER="android16" ;;
                   "6.18") ANDROID_VER="android17" ;;
                   *)
