@@ -66,7 +66,6 @@ jobs:
           echo "        OTA VALIDATION RESULT           "
           echo "========================================"
           python3 scripts/validate_ota.py
-          # Pastikan REPACK_ENABLED selalu ter-set
           if ! grep -q '^REPACK_ENABLED=' "$GITHUB_ENV" 2>/dev/null; then
             if [ -n "${OTA_URL:-}" ]; then
               echo "REPACK_ENABLED=true" >> "$GITHUB_ENV"
@@ -89,24 +88,29 @@ jobs:
 
       - name: Create Manual 16GB Swap File
         run: |
-          echo "=== Freeing up any existing partial swap ==="
           sudo swapoff -a
           if [ -f /swapfile ]; then sudo rm -f /swapfile; fi
-          echo "=== Allocating 16GB Swap ==="
           sudo fallocate -l 16G /swapfile
           sudo chmod 600 /swapfile
           sudo mkswap /swapfile
           sudo swapon /swapfile
-          echo "=== Verified Memory Configuration ==="
           free -h
 
-      - name: Install LLVM and LLD toolchain
+      - name: Install Kernel 6.6 Build Dependencies & LLVM Toolchain
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y clang lld llvm
-          echo ">>> Checking installed versions:"
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            build-essential bc bison flex \
+            libssl-dev libelf-dev libncurses-dev \
+            lz4 zstd cpio rsync kmod dwarves \
+            device-tree-compiler python3 python3-pyelftools \
+            zip unzip curl git jq \
+            clang lld llvm llvm-tools \
+            binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu
+          echo ">>> Toolchain versions:"
           clang --version
           ld.lld --version
+          which aarch64-linux-gnu-gcc || true
 
       - name: Clone RODIN-Kernel (6.6 hyperos/normal)
         run: |
@@ -114,7 +118,6 @@ jobs:
           rm -rf kernel_workspace
           git clone --depth=1 -b "${KERNEL_BRANCH}" "${KERNEL_REPO}" kernel_workspace
 
-          # Deteksi layout
           if [ -d "kernel_workspace/common" ] && [ -f "kernel_workspace/common/Makefile" ]; then
             TREE_DIR="kernel_workspace/common"
             echo ">>> Layout: common/ (AOSP GKI)"
@@ -122,6 +125,9 @@ jobs:
             TREE_DIR="kernel_workspace"
             echo ">>> Layout: single-tree (HyperOS / vendor)"
           fi
+
+          echo ">>> Available defconfigs:"
+          find "${TREE_DIR}/arch/arm64/configs" -maxdepth 3 -type f -name '*defconfig*' 2>/dev/null || true
 
           cd "${TREE_DIR}"
           INPUT_R="${{ inputs.custom_uname_r }}"
@@ -222,12 +228,11 @@ jobs:
             fi
           fi
 
-          echo ">>> Injecting user source files into ${TARGET_TREE}..."
           shopt -s dotglob nullglob
           SRC_FILES=($(pwd)/tools/user_source/*)
           if [ ${#SRC_FILES[@]} -gt 0 ]; then
             cp -r "$(pwd)/tools/user_source/"* "${TARGET_TREE}/"
-            echo "  -> Files injected."
+            echo "  -> Files injected into ${TARGET_TREE}"
           else
             echo "  -> No files found in tools/user_source/."
           fi
@@ -241,7 +246,7 @@ jobs:
           if [ -d "kernel_workspace/common" ]; then
             TARGET_TREE="kernel_workspace/common"
           fi
-      
+
           if [ -d "$PATCH_DIR" ]; then
             cd "${TARGET_TREE}"
             shopt -s nullglob
@@ -251,16 +256,15 @@ jobs:
                 filename=$(basename "$patch_file")
                 if [[ "$filename" == "6.6-"* ]]; then
                   echo "  -> [MATCH] $filename"
-                  # Ganti `exit 1` menjadi `echo "  [!] Warning: patch gagal, lanjutkan..."`
                   if ! patch -p1 --no-backup-if-mismatch < "$patch_file"; then
-                    echo "  [!] WARNING: Patch $filename gagal diterapkan (mungkin konflik). Melanjutkan..."
+                    echo "  [!] WARNING: Patch $filename gagal (konflik). Melanjutkan..."
                   fi
                 elif [[ "$filename" =~ ^[0-9]+\.[0-9]+- ]]; then
                   continue
                 else
                   echo "  -> [GENERIC] $filename"
                   if ! patch -p1 --no-backup-if-mismatch < "$patch_file"; then
-                    echo "  [!] WARNING: Patch $filename gagal diterapkan. Melanjutkan..."
+                    echo "  [!] WARNING: Patch $filename gagal. Melanjutkan..."
                   fi
                 fi
               done
