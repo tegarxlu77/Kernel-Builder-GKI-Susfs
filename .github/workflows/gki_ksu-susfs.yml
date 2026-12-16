@@ -145,66 +145,71 @@ jobs:
           ./scripts/configure_kconfigs.sh
 
       - name: Inject User Source Files
-        if: inputs.enable_nomount != 'No' || inputs.enable_net_opts == true
-        env:
-          NOMOUNT_MODE: ${{ inputs.enable_nomount }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if [ "$NOMOUNT_MODE" != "No" ]; then
-            NOMOUNT_DIR="$(pwd)/tools/user_source/fs/nomount"
-            mkdir -p "$NOMOUNT_DIR"
-            if [ "$NOMOUNT_MODE" = "Canary" ]; then
-              RUN_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-                "https://api.github.com/repos/maxsteeel/nomount/actions/workflows/build.yml/runs?branch=dev&status=success&per_page=1")
-              CANARY_RUN_ID=$(echo "$RUN_JSON" | jq -r '.workflow_runs[0].id // empty')
-              NOMOUNT_REF=$(echo "$RUN_JSON" | jq -r '.workflow_runs[0].head_sha // empty')
-              [ -z "$CANARY_RUN_ID" ] && { echo "[-] Failed to resolve Canary run"; exit 1; }
-              echo "NOMOUNT_CANARY_RUN_ID=$CANARY_RUN_ID" >> "$GITHUB_ENV"
-            else
-              NOMOUNT_REF="master"
-            fi
-            TMP_NM=$(mktemp -d)
-            if curl -fsSL "https://github.com/maxsteeel/nomount/archive/${NOMOUNT_REF}.tar.gz" \
-              | tar -xz --strip-components=3 -C "$TMP_NM" --wildcards '*/kernel/src/*' \
-              && [ -f "$TMP_NM/Makefile" ]; then
-              rm -rf "$NOMOUNT_DIR"
-              mv "$TMP_NM" "$NOMOUNT_DIR"
-            else
-              rm -rf "$TMP_NM"
-              [ "$NOMOUNT_MODE" = "Canary" ] && { echo "[-] Canary fetch failed"; exit 1; }
-            fi
-            if [ -f "$NOMOUNT_DIR/Makefile" ] && ! grep -q -- '-Wno-unused-variable' "$NOMOUNT_DIR/Makefile"; then
-              echo 'ccflags-y += -Wno-unused-variable -Wno-unused-function' >> "$NOMOUNT_DIR/Makefile"
-            fi
+  if: inputs.enable_nomount != 'No' || inputs.enable_net_opts == true
+  env:
+    NOMOUNT_MODE: ${{ inputs.enable_nomount }}
+    GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  run: |
+    TARGET_TREE="kernel_workspace"
+    [ -d "kernel_workspace/common" ] && TARGET_TREE="kernel_workspace/common"
+    if [ "$NOMOUNT_MODE" != "No" ]; then
+      NOMOUNT_DIR="$(pwd)/tools/user_source/fs/nomount"
+      mkdir -p "$NOMOUNT_DIR"
+      if [ "$NOMOUNT_MODE" = "Canary" ]; then
+        RUN_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+          "https://api.github.com/repos/maxsteeel/nomount/actions/workflows/build.yml/runs?branch=dev&status=success&per_page=1")
+        CANARY_RUN_ID=$(echo "$RUN_JSON" | jq -r '.workflow_runs[0].id // empty')
+        NOMOUNT_REF=$(echo "$RUN_JSON" | jq -r '.workflow_runs[0].head_sha // empty')
+        [ -z "$CANARY_RUN_ID" ] && { echo "[-] Gagal resolve Canary run"; exit 1; }
+        echo "NOMOUNT_CANARY_RUN_ID=$CANARY_RUN_ID" >> "$GITHUB_ENV"
+      else
+        NOMOUNT_REF="master"
+      fi
+      TMP_NM=$(mktemp -d)
+      if curl -fsSL "https://github.com/maxsteeel/nomount/archive/${NOMOUNT_REF}.tar.gz" \
+        | tar -xz --strip-components=3 -C "$TMP_NM" --wildcards '*/kernel/src/*' \
+        && [ -f "$TMP_NM/Makefile" ]; then
+        rm -rf "$NOMOUNT_DIR"
+        mv "$TMP_NM" "$NOMOUNT_DIR"
+      else
+        rm -rf "$TMP_NM"
+        [ "$NOMOUNT_MODE" = "Canary" ] && { echo "[-] Canary fetch gagal"; exit 1; }
+      fi
+      if [ -f "$NOMOUNT_DIR/Makefile" ] && ! grep -q -- '-Wno-unused-variable' "$NOMOUNT_DIR/Makefile"; then
+        echo 'ccflags-y += -Wno-unused-variable -Wno-unused-function' >> "$NOMOUNT_DIR/Makefile"
+      fi
+    fi
+    shopt -s dotglob nullglob
+    SRC_FILES=($(pwd)/tools/user_source/*)
+    if [ ${#SRC_FILES[@]} -gt 0 ]; then
+      cp -r "$(pwd)/tools/user_source/"* "${TARGET_TREE}/"
+      echo "  -> Source disuntikkan ke ${TARGET_TREE}"
+    fi
+    
+  - name: Apply User Patches
+  if: inputs.enable_net_opts == true
+  run: |
+    PATCH_DIR="$(pwd)/tools/user_patches"
+    TARGET_TREE="kernel_workspace"
+    [ -d "kernel_workspace/common" ] && TARGET_TREE="kernel_workspace/common"
+    if [ -d "$PATCH_DIR" ]; then
+      cd "${TARGET_TREE}"
+      shopt -s nullglob
+      patches=("$PATCH_DIR"/*.patch)
+      if [ ${#patches[@]} -gt 0 ]; then
+        for patch_file in "${patches[@]}"; do
+          filename=$(basename "$patch_file")
+          if [[ "$filename" == "6.6-"* ]]; then
+            patch -p1 --no-backup-if-mismatch < "$patch_file" || { echo "[-] Patch gagal: $filename"; exit 1; }
+          elif [[ "$filename" =~ ^[0-9]+\.[0-9]+- ]]; then
+            continue
+          else
+            patch -p1 --no-backup-if-mismatch < "$patch_file" || { echo "[-] Patch gagal: $filename"; exit 1; }
           fi
-          shopt -s dotglob nullglob
-          SRC_FILES=($(pwd)/tools/user_source/*)
-          if [ ${#SRC_FILES[@]} -gt 0 ]; then
-            cp -r "$(pwd)/tools/user_source/"* kernel_workspace/common/ 2>/dev/null || cp -r "$(pwd)/tools/user_source/"* kernel_workspace/
-          fi
-
-      - name: Apply User Patches
-        if: inputs.enable_net_opts == true
-        run: |
-          PATCH_DIR="$(pwd)/tools/user_patches"
-          if [ -d "$PATCH_DIR" ]; then
-            cd kernel_workspace/common 2>/dev/null || cd kernel_workspace
-            shopt -s nullglob
-            patches=("$PATCH_DIR"/*.patch)
-            if [ ${#patches[@]} -gt 0 ]; then
-              for patch_file in "${patches[@]}"; do
-                filename=$(basename "$patch_file")
-                if [[ "$filename" == "6.6-"* ]]; then
-                  patch -p1 --no-backup-if-mismatch < "$patch_file" || { echo "[-] Patch failed: $filename"; exit 1; }
-                elif [[ "$filename" =~ ^[0-9]+\.[0-9]+- ]]; then
-                  continue
-                else
-                  patch -p1 --no-backup-if-mismatch < "$patch_file" || { echo "[-] Patch failed: $filename"; exit 1; }
-                fi
-              done
-            fi
-            cd ../..
-          fi
+        done
+      fi
+      cd ../..
+    fi
 
       - name: Build common kernel Image
         env:
