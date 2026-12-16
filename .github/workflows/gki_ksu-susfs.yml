@@ -7,15 +7,13 @@ on:
         description: "Build Name"
         required: true
         type: string
-
       enable_ksu_susfs:
         description: "Integrate FinaSU with SUSFS?"
         required: false
         type: boolean
         default: true
-
       enable_nomount:
-        description: "Inject NoMount VFS module (Stable/Canary)"
+        description: "Inject NoMount VFS module"
         required: false
         type: choice
         default: "No"
@@ -23,24 +21,20 @@ on:
           - "No"
           - "Stable"
           - "Canary"
-
       ota_url:
         description: "Full OTA ZIP URL (blank produces AK3 zip)"
         required: false
         type: string
-
       custom_uname_r:
         description: "Custom uname -r (leave blank for default)"
         required: false
         type: string
         default: ''
-
       custom_uname_v:
         description: "Custom uname -v (leave blank for default)"
         required: false
         type: string
         default: ''
-
       enable_net_opts:
         description: "Inject Network Optimizations (BBR, CAKE, FastOpen, ECN)"
         required: false
@@ -52,6 +46,8 @@ env:
   KERNEL_BRANCH: hyperos/normal
   BASE_VER: "6.6"
   OTA_URL: ${{ inputs.ota_url }}
+  FINA_REPO: https://github.com/LyraVoid/FinaSU.git
+  FINA_BRANCH: master
 
 jobs:
   build:
@@ -70,6 +66,14 @@ jobs:
           echo "        OTA VALIDATION RESULT           "
           echo "========================================"
           python3 scripts/validate_ota.py
+          # Pastikan REPACK_ENABLED selalu ter-set
+          if ! grep -q '^REPACK_ENABLED=' "$GITHUB_ENV" 2>/dev/null; then
+            if [ -n "${OTA_URL:-}" ]; then
+              echo "REPACK_ENABLED=true" >> "$GITHUB_ENV"
+            else
+              echo "REPACK_ENABLED=false" >> "$GITHUB_ENV"
+            fi
+          fi
           echo "========================================"
 
       - name: Free Disk Space (Ubuntu)
@@ -85,12 +89,15 @@ jobs:
 
       - name: Create Manual 16GB Swap File
         run: |
+          echo "=== Freeing up any existing partial swap ==="
           sudo swapoff -a
           if [ -f /swapfile ]; then sudo rm -f /swapfile; fi
+          echo "=== Allocating 16GB Swap ==="
           sudo fallocate -l 16G /swapfile
           sudo chmod 600 /swapfile
           sudo mkswap /swapfile
           sudo swapon /swapfile
+          echo "=== Verified Memory Configuration ==="
           free -h
 
       - name: Clone RODIN-Kernel (6.6 hyperos/normal)
@@ -98,19 +105,28 @@ jobs:
           set -euo pipefail
           rm -rf kernel_workspace
           git clone --depth=1 -b "${KERNEL_BRANCH}" "${KERNEL_REPO}" kernel_workspace
-          cd kernel_workspace
-          # RODIN-Kernel是完整的kernel树，直接使用即可
 
-          cd common 2>/dev/null || cd .
+          # Deteksi layout
+          if [ -d "kernel_workspace/common" ] && [ -f "kernel_workspace/common/Makefile" ]; then
+            TREE_DIR="kernel_workspace/common"
+            echo ">>> Layout: common/ (AOSP GKI)"
+          else
+            TREE_DIR="kernel_workspace"
+            echo ">>> Layout: single-tree (HyperOS / vendor)"
+          fi
+
+          cd "${TREE_DIR}"
           INPUT_R="${{ inputs.custom_uname_r }}"
           INPUT_V="${{ inputs.custom_uname_v }}"
 
           if [ -n "$INPUT_R" ]; then
             CLEAN_HASH=$(echo "$INPUT_R" | xargs | sed -E 's/^.*-g([0-9a-fA-F]+.*)$/\1/; s/^g([0-9a-fA-F]+)/\1/')
-            echo "OFFICIAL_HASH=$CLEAN_HASH" >> $GITHUB_ENV
+            echo "OFFICIAL_HASH=$CLEAN_HASH" >> "$GITHUB_ENV"
+            echo ">>> [OVERRIDE] Custom Hash: $CLEAN_HASH"
           else
             DEFAULT_HASH=$(git rev-parse --short=12 HEAD)
-            echo "OFFICIAL_HASH=$DEFAULT_HASH" >> $GITHUB_ENV
+            echo "OFFICIAL_HASH=$DEFAULT_HASH" >> "$GITHUB_ENV"
+            echo ">>> Default Hash: $DEFAULT_HASH"
           fi
 
           if [ -n "$INPUT_V" ]; then
@@ -120,102 +136,133 @@ jobs:
             else
               CUSTOM_EPOCH=$(date -u -d "$CLEAN_DATE_STR" +%s)
             fi
-            echo "OFFICIAL_DATE=$CUSTOM_EPOCH" >> $GITHUB_ENV
+            echo "OFFICIAL_DATE=$CUSTOM_EPOCH" >> "$GITHUB_ENV"
+            echo ">>> [OVERRIDE] Custom Date Epoch: $CUSTOM_EPOCH"
           else
             DEFAULT_DATE=$(git log -1 --format=%ct)
-            echo "OFFICIAL_DATE=$DEFAULT_DATE" >> $GITHUB_ENV
+            echo "OFFICIAL_DATE=$DEFAULT_DATE" >> "$GITHUB_ENV"
+            echo ">>> Default Date Epoch: $DEFAULT_DATE"
           fi
-
-      - name: Setup repo tool (optional, tidak digunakan untuk RODIN)
-        run: echo "RODIN-Kernel menggunakan git langsung, repo tool tidak diperlukan."
 
       - name: Integrate FinaSU (Root Manager)
         if: inputs.enable_ksu_susfs == true
         env:
-          INTEGRATE_SUSFS: ${{ inputs.enable_ksu_susfs }}
+          FINA_REPO: ${{ env.FINA_REPO }}
+          FINA_BRANCH: ${{ env.FINA_BRANCH }}
         run: |
+          chmod +x scripts/inject_FinaSU.sh
           bash ./scripts/inject_FinaSU.sh
 
       - name: Configure Kconfigs
         env:
           ENABLE_NOMOUNT: ${{ inputs.enable_nomount != 'No' }}
           ENABLE_NET_OPTS: ${{ inputs.enable_net_opts }}
+          INTEGRATE_FINASU: ${{ inputs.enable_ksu_susfs }}
         run: |
           chmod +x scripts/configure_kconfigs.sh
           ./scripts/configure_kconfigs.sh
 
-       - name: Inject User Source Files
-  if: inputs.enable_nomount != 'No' || inputs.enable_net_opts == true
-  env:
-    NOMOUNT_MODE: ${{ inputs.enable_nomount }}
-    GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  run: |
-    TARGET_TREE="kernel_workspace"
-    [ -d "kernel_workspace/common" ] && TARGET_TREE="kernel_workspace/common"
-    if [ "$NOMOUNT_MODE" != "No" ]; then
-      NOMOUNT_DIR="$(pwd)/tools/user_source/fs/nomount"
-      mkdir -p "$NOMOUNT_DIR"
-      if [ "$NOMOUNT_MODE" = "Canary" ]; then
-        RUN_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-          "https://api.github.com/repos/maxsteeel/nomount/actions/workflows/build.yml/runs?branch=dev&status=success&per_page=1")
-        CANARY_RUN_ID=$(echo "$RUN_JSON" | jq -r '.workflow_runs[0].id // empty')
-        NOMOUNT_REF=$(echo "$RUN_JSON" | jq -r '.workflow_runs[0].head_sha // empty')
-        [ -z "$CANARY_RUN_ID" ] && { echo "[-] Gagal resolve Canary run"; exit 1; }
-        echo "NOMOUNT_CANARY_RUN_ID=$CANARY_RUN_ID" >> "$GITHUB_ENV"
-      else
-        NOMOUNT_REF="master"
-      fi
-      TMP_NM=$(mktemp -d)
-      if curl -fsSL "https://github.com/maxsteeel/nomount/archive/${NOMOUNT_REF}.tar.gz" \
-        | tar -xz --strip-components=3 -C "$TMP_NM" --wildcards '*/kernel/src/*' \
-        && [ -f "$TMP_NM/Makefile" ]; then
-        rm -rf "$NOMOUNT_DIR"
-        mv "$TMP_NM" "$NOMOUNT_DIR"
-      else
-        rm -rf "$TMP_NM"
-        [ "$NOMOUNT_MODE" = "Canary" ] && { echo "[-] Canary fetch gagal"; exit 1; }
-      fi
-      if [ -f "$NOMOUNT_DIR/Makefile" ] && ! grep -q -- '-Wno-unused-variable' "$NOMOUNT_DIR/Makefile"; then
-        echo 'ccflags-y += -Wno-unused-variable -Wno-unused-function' >> "$NOMOUNT_DIR/Makefile"
-      fi
-    fi
-    shopt -s dotglob nullglob
-    SRC_FILES=($(pwd)/tools/user_source/*)
-    if [ ${#SRC_FILES[@]} -gt 0 ]; then
-      cp -r "$(pwd)/tools/user_source/"* "${TARGET_TREE}/"
-      echo "  -> Source disuntikkan ke ${TARGET_TREE}"
-    fi
-    
-    - name: Apply User Patches
-  if: inputs.enable_net_opts == true
-  run: |
-    PATCH_DIR="$(pwd)/tools/user_patches"
-    TARGET_TREE="kernel_workspace"
-    [ -d "kernel_workspace/common" ] && TARGET_TREE="kernel_workspace/common"
-    if [ -d "$PATCH_DIR" ]; then
-      cd "${TARGET_TREE}"
-      shopt -s nullglob
-      patches=("$PATCH_DIR"/*.patch)
-      if [ ${#patches[@]} -gt 0 ]; then
-        for patch_file in "${patches[@]}"; do
-          filename=$(basename "$patch_file")
-          if [[ "$filename" == "6.6-"* ]]; then
-            patch -p1 --no-backup-if-mismatch < "$patch_file" || { echo "[-] Patch gagal: $filename"; exit 1; }
-          elif [[ "$filename" =~ ^[0-9]+\.[0-9]+- ]]; then
-            continue
-          else
-            patch -p1 --no-backup-if-mismatch < "$patch_file" || { echo "[-] Patch gagal: $filename"; exit 1; }
+      - name: Inject User Source Files
+        if: inputs.enable_nomount != 'No' || inputs.enable_net_opts == true
+        env:
+          NOMOUNT_MODE: ${{ inputs.enable_nomount }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TARGET_TREE="kernel_workspace"
+          if [ -d "kernel_workspace/common" ]; then
+            TARGET_TREE="kernel_workspace/common"
           fi
-        done
-      fi
-      cd ../..
-    fi
+
+          if [ "$NOMOUNT_MODE" != "No" ]; then
+            NOMOUNT_DIR="$(pwd)/tools/user_source/fs/nomount"
+            mkdir -p "$NOMOUNT_DIR"
+
+            if [ "$NOMOUNT_MODE" = "Canary" ]; then
+              echo ">>> Resolving NoMount Canary run..."
+              RUN_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+                "https://api.github.com/repos/maxsteeel/nomount/actions/workflows/build.yml/runs?branch=dev&status=success&per_page=1")
+              CANARY_RUN_ID=$(echo "$RUN_JSON" | jq -r '.workflow_runs[0].id // empty')
+              NOMOUNT_REF=$(echo "$RUN_JSON" | jq -r '.workflow_runs[0].head_sha // empty')
+              if [ -z "$CANARY_RUN_ID" ] || [ -z "$NOMOUNT_REF" ]; then
+                echo "[-] Failed to resolve Canary NoMount run"
+                exit 1
+              fi
+              echo "NOMOUNT_CANARY_RUN_ID=$CANARY_RUN_ID" >> "$GITHUB_ENV"
+            else
+              NOMOUNT_REF="master"
+            fi
+
+            TMP_NM=$(mktemp -d)
+            if curl -fsSL "https://github.com/maxsteeel/nomount/archive/${NOMOUNT_REF}.tar.gz" \
+              | tar -xz --strip-components=3 -C "$TMP_NM" --wildcards '*/kernel/src/*' \
+              && [ -f "$TMP_NM/Makefile" ]; then
+              rm -rf "$NOMOUNT_DIR"
+              mv "$TMP_NM" "$NOMOUNT_DIR"
+              echo "  -> Updated fs/nomount from upstream ${NOMOUNT_REF:0:7}"
+            else
+              rm -rf "$TMP_NM"
+              if [ "$NOMOUNT_MODE" = "Canary" ]; then
+                echo "[-] Canary fetch failed; aborting"
+                exit 1
+              fi
+              echo "[!] Upstream fetch failed; using bundled tools/user_source/fs/nomount"
+            fi
+
+            if [ -f "$NOMOUNT_DIR/Makefile" ] && ! grep -q -- '-Wno-unused-variable' "$NOMOUNT_DIR/Makefile"; then
+              echo 'ccflags-y += -Wno-unused-variable -Wno-unused-function' >> "$NOMOUNT_DIR/Makefile"
+            fi
+          fi
+
+          echo ">>> Injecting user source files into ${TARGET_TREE}..."
+          shopt -s dotglob nullglob
+          SRC_FILES=($(pwd)/tools/user_source/*)
+          if [ ${#SRC_FILES[@]} -gt 0 ]; then
+            cp -r "$(pwd)/tools/user_source/"* "${TARGET_TREE}/"
+            echo "  -> Files injected."
+          else
+            echo "  -> No files found in tools/user_source/."
+          fi
+
+      - name: Apply User Patches
+        if: inputs.enable_net_opts == true
+        run: |
+          set -euo pipefail
+          PATCH_DIR="$(pwd)/tools/user_patches"
+          TARGET_TREE="kernel_workspace"
+          if [ -d "kernel_workspace/common" ]; then
+            TARGET_TREE="kernel_workspace/common"
+          fi
+
+          if [ -d "$PATCH_DIR" ]; then
+            cd "${TARGET_TREE}"
+            shopt -s nullglob
+            patches=("$PATCH_DIR"/*.patch)
+            if [ ${#patches[@]} -gt 0 ]; then
+              for patch_file in "${patches[@]}"; do
+                filename=$(basename "$patch_file")
+                if [[ "$filename" == "6.6-"* ]]; then
+                  echo "  -> [MATCH] $filename"
+                  patch -p1 --no-backup-if-mismatch < "$patch_file" || { echo "[-] Patch failed: $filename"; exit 1; }
+                elif [[ "$filename" =~ ^[0-9]+\.[0-9]+- ]]; then
+                  continue
+                else
+                  echo "  -> [GENERIC] $filename"
+                  patch -p1 --no-backup-if-mismatch < "$patch_file" || { echo "[-] Patch failed: $filename"; exit 1; }
+                fi
+              done
+            else
+              echo ">>> No .patch files found."
+            fi
+            cd ../..
+          fi
 
       - name: Build common kernel Image
         env:
           ENABLE_NOMOUNT: ${{ inputs.enable_nomount != 'No' }}
           ENABLE_NET_OPTS: ${{ inputs.enable_net_opts }}
         run: |
+          chmod +x scripts/build_kernel.sh
           OFFICIAL_HASH=${{ env.OFFICIAL_HASH }} \
           OFFICIAL_DATE=${{ env.OFFICIAL_DATE }} \
           bash ./scripts/build_kernel.sh
@@ -227,7 +274,10 @@ jobs:
           source .venv/bin/activate
           pip install git+https://github.com/shoey63/payload-dumper
           mkdir -p work/stock
-          python3 ./scripts/ota_pull.py --source "$OTA_URL" --partition boot --outdir work/stock
+          python3 ./scripts/ota_pull.py \
+            --source "$OTA_URL" \
+            --partition boot \
+            --outdir work/stock
           find work/stock -maxdepth 1 -type f \( -name 'boot.img' -o -name 'boot-*.img' \) -ls
 
       - name: Repack boot image with built Image
@@ -238,22 +288,33 @@ jobs:
           BOOT_IMG="$(find work/stock -maxdepth 1 -type f \( -name 'boot.img' -o -name 'boot-*.img' \) | head -n 1)"
           [ -n "$BOOT_IMG" ] || { echo "[-] Could not find stock boot image"; exit 1; }
           STOCK_NAME="$(basename "$BOOT_IMG" .img)"
-          bash ./scripts/boot_swap.sh --boot "$BOOT_IMG" --image "out/Image" --magiskboot "./tools/magiskboot" --outdir "out/final" --outname "${STOCK_NAME}-repacked.img" --workdir "work/repack-tmp"
+          bash ./scripts/boot_swap.sh \
+            --boot "$BOOT_IMG" \
+            --image "out/Image" \
+            --magiskboot "./tools/magiskboot" \
+            --outdir "out/final" \
+            --outname "${STOCK_NAME}-repacked.img" \
+            --workdir "work/repack-tmp"
 
       - name: Prepare Final Artifacts
         run: |
           mkdir -p out/final
-          echo -e "KERNEL_REPO=${KERNEL_REPO}\nKERNEL_BRANCH=${KERNEL_BRANCH}\nBASE_VER=6.6\nTIMESTAMP=$(date -u '+%Y-%m-%d %H:%M:%S UTC')" > out/final/repack_metadata.txt
+          echo -e "KERNEL_REPO=${KERNEL_REPO}\nKERNEL_BRANCH=${KERNEL_BRANCH}\nBASE_VER=6.6\nROOT_MANAGER=FinaSU\nTIMESTAMP=$(date -u '+%Y-%m-%d %H:%M:%S UTC')" > out/final/repack_metadata.txt
           SAFE_BUILD_NAME=$(echo "${{ inputs.build_name }}" | tr ' /' '__')
-          if [ "$REPACK_ENABLED" != "true" ]; then
-            echo "ARTIFACT_NAME=FinaSU-6.6-AK3" >> $GITHUB_ENV
-            git clone --depth=1 -b master https://github.com/shoey63/AnyKernel3.git AnyKernel3-Builder
+          AK3_REPO="https://github.com/shoey63/AnyKernel3.git"
+          AK3_BRANCH="master"
+
+          if [ "${REPACK_ENABLED:-false}" != "true" ]; then
+            echo ">>> AK3 zip mode"
+            echo "ARTIFACT_NAME=FinaSU-6.6-AK3" >> "$GITHUB_ENV"
+            git clone --depth=1 -b "$AK3_BRANCH" "$AK3_REPO" AnyKernel3-Builder
             rm -rf AnyKernel3-Builder/.git AnyKernel3-Builder/README.md AnyKernel3-Builder/*placeholder
             cp -f out/Image AnyKernel3-Builder/
             cp -r AnyKernel3-Builder/* out/final/
           else
-            echo "ARTIFACT_NAME=${SAFE_BUILD_NAME}" >> $GITHUB_ENV
-            git clone --depth=1 -b master https://github.com/shoey63/AnyKernel3.git AnyKernel3-Builder
+            echo ">>> OTA repack mode"
+            echo "ARTIFACT_NAME=${SAFE_BUILD_NAME}" >> "$GITHUB_ENV"
+            git clone --depth=1 -b "$AK3_BRANCH" "$AK3_REPO" AnyKernel3-Builder
             rm -rf AnyKernel3-Builder/.git AnyKernel3-Builder/README.md AnyKernel3-Builder/*placeholder
             cp -f out/Image AnyKernel3-Builder/
             cd AnyKernel3-Builder
@@ -279,20 +340,29 @@ jobs:
           if [ "$NOMOUNT_MODE" = "Canary" ]; then
             ARTIFACTS_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
               "https://api.github.com/repos/maxsteeel/nomount/actions/runs/${NOMOUNT_CANARY_RUN_ID}/artifacts")
+            ARTIFACT_NAME=$(echo "$ARTIFACTS_JSON" | jq -r '.artifacts[] | select(.expired == false and (.name | startswith("NoMount-"))) | .name' | head -n 1)
             DOWNLOAD_URL=$(echo "$ARTIFACTS_JSON" | jq -r '.artifacts[] | select(.expired == false and (.name | startswith("NoMount-"))) | .archive_download_url' | head -n 1)
+            [ -z "$DOWNLOAD_URL" ] || [ "$DOWNLOAD_URL" = "null" ] && { echo "[-] No valid Canary artifact"; exit 1; }
             curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -o temp_artifact.zip "$DOWNLOAD_URL"
             unzip -q temp_artifact.zip -d nomount_stage/
+            rm temp_artifact.zip
             INNER_ZIP=$(find nomount_stage -maxdepth 2 -name "*.zip" | head -n 1)
-            [ -n "$INNER_ZIP" ] && unzip -q "$INNER_ZIP" -d nomount_extracted/ || cp -r nomount_stage/* nomount_extracted/
-            rm -rf nomount_stage temp_artifact.zip
+            if [ -n "$INNER_ZIP" ]; then
+              unzip -q "$INNER_ZIP" -d nomount_extracted/
+            else
+              cp -r nomount_stage/* nomount_extracted/
+            fi
+            rm -rf nomount_stage
           else
             RELEASE_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
               "https://api.github.com/repos/maxsteeel/nomount/releases/latest")
             DOWNLOAD_URL=$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name | endswith(".zip")) | .browser_download_url' | head -n 1)
+            [ -z "$DOWNLOAD_URL" ] || [ "$DOWNLOAD_URL" = "null" ] && { echo "[-] No valid Stable artifact"; exit 1; }
             curl -fsSL -o temp_module.zip "$DOWNLOAD_URL"
             unzip -q temp_module.zip -d nomount_extracted/
             rm temp_module.zip
           fi
+          ls -la nomount_extracted/
 
       - name: Upload NoMount Module
         if: inputs.enable_nomount != 'No'
