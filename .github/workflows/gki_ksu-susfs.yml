@@ -100,6 +100,14 @@ jobs:
           echo "=== Verified Memory Configuration ==="
           free -h
 
+      - name: Install LLVM and LLD toolchain
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang lld llvm
+          echo ">>> Checking installed versions:"
+          clang --version
+          ld.lld --version
+
       - name: Clone RODIN-Kernel (6.6 hyperos/normal)
         run: |
           set -euo pipefail
