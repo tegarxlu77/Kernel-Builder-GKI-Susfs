@@ -38,17 +38,19 @@ cd "${TREE_DIR}"
 SETUP_OK=false
 
 if [ -f "../${MANAGER_DIR}/kernel/setup.sh" ]; then
-    echo ">>> Running FinaSU setup.sh..."
-    SETUP_SRC="../${MANAGER_DIR}"
+    echo ">>> Running FinaSU setup.sh (common-tree)..."
+    if bash "../${MANAGER_DIR}/kernel/setup.sh" "${FINA_BRANCH}" 2>&1; then
+        SETUP_OK=true
+        echo ">>> setup.sh succeeded"
+    else
+        echo ">>> [!] setup.sh failed, cleaning partial state..."
+        rm -rf drivers/kernelsu
+        sed -i '/drivers\/kernelsu\/Kconfig/d' drivers/Kconfig 2>/dev/null || true
+        sed -i '/kernelsu\//d' drivers/Makefile 2>/dev/null || true
+    fi
 elif [ -f "${MANAGER_DIR}/kernel/setup.sh" ]; then
     echo ">>> Running FinaSU setup.sh (single-tree)..."
-    SETUP_SRC="${MANAGER_DIR}"
-else
-    SETUP_SRC=""
-fi
-
-if [ -n "$SETUP_SRC" ]; then
-    if bash "${SETUP_SRC}/kernel/setup.sh" "${FINA_BRANCH}" 2>&1; then
+    if bash "${MANAGER_DIR}/kernel/setup.sh" "${FINA_BRANCH}" 2>&1; then
         SETUP_OK=true
         echo ">>> setup.sh succeeded"
     else
@@ -75,11 +77,9 @@ if [ "$SETUP_OK" = "false" ]; then
     rm -rf drivers/kernelsu
     cp -a "${SRC_KERNEL}" drivers/kernelsu
 
-    # Kconfig hook
     if [ -f "drivers/Kconfig" ] && ! grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig; then
         echo 'source "drivers/kernelsu/Kconfig"' >> drivers/Kconfig
     fi
-    # Makefile hook
     if [ -f "drivers/Makefile" ] && ! grep -q 'kernelsu/' drivers/Makefile; then
         echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
     fi
@@ -87,38 +87,51 @@ fi
 
 cd ../..
 
-# === 6. Inject sandbox variables into FinaSU build files ===
-cd "${MANAGER_DIR}"
-CALCULATED_COUNT=$(git rev-list --count HEAD 2>/dev/null || echo "1")
-CALCULATED_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v1.0.0")
-SHORT_HASH=$(git rev-parse --short=7 HEAD 2>/dev/null || echo "0000000")
+# === 6. Injeksi sandbox vars (AMAN, tanpa cd paksa) ===
+echo ">>> Locating FinaSU directory for sandbox injection..."
+FINA_REAL_DIR=""
+for candidate in "${MANAGER_DIR}" "KernelSU" "../${MANAGER_DIR}" "../KernelSU"; do
+    if [ -d "$candidate" ]; then
+        FINA_REAL_DIR="$candidate"
+        break
+    fi
+done
 
-TARGET_BUILD_FILE=""
-if [ -f "kernel/Kbuild" ]; then
-    TARGET_BUILD_FILE="kernel/Kbuild"
-elif [ -f "kernel/Makefile" ]; then
-    TARGET_BUILD_FILE="kernel/Makefile"
+if [ -z "$FINA_REAL_DIR" ] && [ -L "drivers/kernelsu" ]; then
+    FINA_REAL_DIR=$(readlink -f drivers/kernelsu | xargs dirname 2>/dev/null || true)
 fi
 
-if [ -n "$TARGET_BUILD_FILE" ]; then
-    {
-        echo "override KSU_GIT_VERSION_VALID := false"
-        echo "override KSU_GIT_VERSION := ${CALCULATED_COUNT}"
-        echo "override KSU_GIT_TAG := ${CALCULATED_TAG}"
-        echo "override KSU_COMMIT_SHA := ${SHORT_HASH}"
-        echo "override KSU_GIT_BRANCH := ${FINA_BRANCH}"
-        echo "override LOCAL_GIT_EXISTS := 1"
-        echo "override KSU_LOCAL_VERSION := ${CALCULATED_COUNT}"
-        echo "override KSU_TAG_NAME := ${CALCULATED_TAG}"
-        echo "override KSU_BRANCH_NAME := ${FINA_BRANCH}"
-        cat "$TARGET_BUILD_FILE"
-    } > "${TARGET_BUILD_FILE}.tmp" && mv "${TARGET_BUILD_FILE}.tmp" "$TARGET_BUILD_FILE"
-    echo ">>> Sandbox vars injected into ${TARGET_BUILD_FILE}"
-fi
+if [ -n "$FINA_REAL_DIR" ] && [ -d "$FINA_REAL_DIR" ]; then
+    echo ">>> Found FinaSU at: $FINA_REAL_DIR"
+    cd "$FINA_REAL_DIR"
 
-cd ..
+    CALCULATED_COUNT=$(git rev-list --count HEAD 2>/dev/null || echo "1")
+    CALCULATED_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v1.0.0")
+    SHORT_HASH=$(git rev-parse --short=7 HEAD 2>/dev/null || echo "0000000")
+
+    TARGET_BUILD_FILE=""
+    [ -f "kernel/Kbuild" ] && TARGET_BUILD_FILE="kernel/Kbuild"
+    [ -z "$TARGET_BUILD_FILE" ] && [ -f "kernel/Makefile" ] && TARGET_BUILD_FILE="kernel/Makefile"
+
+    if [ -n "$TARGET_BUILD_FILE" ]; then
+        {
+            echo "override KSU_GIT_VERSION_VALID := false"
+            echo "override KSU_GIT_VERSION := ${CALCULATED_COUNT}"
+            echo "override KSU_GIT_TAG := ${CALCULATED_TAG}"
+            echo "override KSU_COMMIT_SHA := ${SHORT_HASH}"
+            echo "override KSU_GIT_BRANCH := ${FINA_BRANCH}"
+            echo "override LOCAL_GIT_EXISTS := 1"
+            echo "override KSU_LOCAL_VERSION := ${CALCULATED_COUNT}"
+            echo "override KSU_TAG_NAME := ${CALCULATED_TAG}"
+            echo "override KSU_BRANCH_NAME := ${FINA_BRANCH}"
+            cat "$TARGET_BUILD_FILE"
+        } > "${TARGET_BUILD_FILE}.tmp" && mv "${TARGET_BUILD_FILE}.tmp" "$TARGET_BUILD_FILE"
+        echo ">>> Sandbox vars injected into ${TARGET_BUILD_FILE}"
+    fi
+
+    cd ../..
+else
+    echo "[!] WARNING: FinaSU directory not found. Skipping sandbox injection."
+fi
 
 echo ">>> FinaSU integration complete."
-echo "    Tag   : ${CALCULATED_TAG}"
-echo "    Count : ${CALCULATED_COUNT}"
-echo "    Hash  : ${SHORT_HASH}"
