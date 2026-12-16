@@ -6,7 +6,6 @@ ENABLE_NOMOUNT=${ENABLE_NOMOUNT:-false}
 ENABLE_NET_OPTS=${ENABLE_NET_OPTS:-false}
 INTEGRATE_FINASU=${INTEGRATE_FINASU:-true}
 
-# === 1. Deteksi root ===
 if [ -d "kernel_workspace/common" ] && [ -f "kernel_workspace/common/Makefile" ]; then
     KERNEL_ROOT="kernel_workspace/common"
     IS_COMMON=true
@@ -20,7 +19,9 @@ echo ">>> Kernel root: ${KERNEL_ROOT} (IS_COMMON=${IS_COMMON})"
 
 cd "${KERNEL_ROOT}"
 
-# === 2. Kumpulkan fragment ===
+echo ">>> Listing available defconfigs:"
+find arch/arm64/configs -maxdepth 3 -type f -name '*defconfig*' 2>/dev/null || true
+
 FRAGMENT_SRC=""
 for f in "../tools/custom_combined.fragment" "../../tools/custom_combined.fragment" \
          "../tools/custom.fragment" "../../tools/custom.fragment"; do
@@ -41,7 +42,6 @@ else
     : > "$TMP_FRAGMENT"
 fi
 
-# FinaSU + SUSFS
 if [ "$INTEGRATE_FINASU" = "true" ]; then
     echo ">>> Appending FinaSU + SUSFS config"
     cat << 'EOF' >> "$TMP_FRAGMENT"
@@ -59,13 +59,11 @@ CONFIG_KSU_SUSFS_SUS_MAP=y
 EOF
 fi
 
-# NoMount
 if [ "$ENABLE_NOMOUNT" = "true" ]; then
     echo ">>> Appending NoMount config"
     echo "CONFIG_NOMOUNT=y" >> "$TMP_FRAGMENT"
 fi
 
-# Net opts
 if [ "$ENABLE_NET_OPTS" = "true" ]; then
     echo ">>> Appending network optimizations"
     cat << 'EOF' >> "$TMP_FRAGMENT"
@@ -80,20 +78,39 @@ CONFIG_TCP_ECN_FALLBACK=y
 EOF
 fi
 
-# === 3. Cari defconfig ===
+# Stabilisasi build Direct Make (hindari error BTF/pahole, ZSTD, WERROR, DWARF)
+cat << 'EOF' >> "$TMP_FRAGMENT"
+CONFIG_WERROR=n
+CONFIG_MODULE_COMPRESS_NONE=y
+CONFIG_DEBUG_INFO_BTF=n
+CONFIG_GENDWARFKSYMS=n
+EOF
+
 DEFCONFIG=""
-for candidate in \
-    arch/arm64/configs/rodin_defconfig \
-    arch/arm64/configs/gki_defconfig \
-    arch/arm64/configs/hyperos_defconfig \
-    arch/arm64/configs/vendor/rodin_defconfig \
-    arch/arm64/configs/vendor/gki_defconfig \
-    arch/arm64/configs/vendor/hyperos_defconfig; do
-    if [ -f "$candidate" ]; then
-        DEFCONFIG="$candidate"
-        break
-    fi
-done
+# Prioritaskan defconfig RODIN/HyperOS/GKI sebelum generic defconfig
+while IFS= read -r candidate; do
+    [ -n "$candidate" ] && DEFCONFIG="$candidate" && break
+done < <(find arch/arm64/configs -maxdepth 3 -type f \( \
+    -name '*rodin*defconfig*' -o \
+    -name '*hyperos*defconfig*' -o \
+    -name 'vendor/*defconfig*' -o \
+    -name '*xiaomi*defconfig*' -o \
+    -name 'gki_defconfig' -o \
+    -name '*gki*defconfig*' \
+    \) 2>/dev/null | sort)
+
+if [ -z "$DEFCONFIG" ]; then
+    for candidate in \
+        arch/arm64/configs/rodin_defconfig \
+        arch/arm64/configs/gki_defconfig \
+        arch/arm64/configs/hyperos_defconfig \
+        arch/arm64/configs/defconfig; do
+        if [ -f "$candidate" ]; then
+            DEFCONFIG="$candidate"
+            break
+        fi
+    done
+fi
 
 if [ -z "$DEFCONFIG" ]; then
     DEFCONFIG=$(find arch/arm64/configs -maxdepth 2 -type f -name '*defconfig' 2>/dev/null | head -n 1 || true)
@@ -104,18 +121,17 @@ if [ -z "$DEFCONFIG" ] || [ ! -f "$DEFCONFIG" ]; then
     exit 1
 fi
 echo ">>> Using defconfig: ${DEFCONFIG}"
+echo "SELECTED_DEFCONFIG=${DEFCONFIG}" >> "${GITHUB_ENV:-/dev/null}" 2>/dev/null || true
+echo "${DEFCONFIG}" > /tmp/selected_defconfig.txt
 
-# === 4. Merge fragment into defconfig (replace existing keys) ===
 while IFS= read -r line || [ -n "$line" ]; do
     [[ "$line" =~ ^[[:space:]]*# ]] && continue
     [[ -z "${line// }" ]] && continue
     key="${line%%=*}"
-    # Preserve original formatting (do not rewrite config-defined values)
     sed -i "/^${key}=/d" "$DEFCONFIG"
     echo "$line" >> "$DEFCONFIG"
 done < "$TMP_FRAGMENT"
 
-# === 5. Pastikan LSM memuat kernelsu ===
 if ! grep -q 'kernelsu' "$DEFCONFIG"; then
     if grep -q '^CONFIG_LSM=' "$DEFCONFIG"; then
         sed -i 's/^CONFIG_LSM="\(.*\)"/CONFIG_LSM="\1,kernelsu"/' "$DEFCONFIG"
@@ -125,36 +141,40 @@ if ! grep -q 'kernelsu' "$DEFCONFIG"; then
     echo ">>> Added kernelsu to CONFIG_LSM"
 fi
 
-# Wajib aktif
 for req in CONFIG_KALLSYMS CONFIG_KPROBES CONFIG_MODULES; do
     grep -q "^${req}=y" "$DEFCONFIG" || echo "${req}=y" >> "$DEFCONFIG"
 done
 
-# === 6. Netralisasi ABI check & trimming ===
-echo ">>> Neutralizing ABI checks & trimming for 6.6..."
+# Hook NoMount ke fs/Makefile dan fs/Kconfig
+if [ "$ENABLE_NOMOUNT" = "true" ]; then
+    if [ -f "fs/Makefile" ] && ! grep -q 'nomount/' fs/Makefile; then
+        echo 'obj-$(CONFIG_NOMOUNT) += nomount/' >> fs/Makefile
+        echo ">>> Added NoMount hook to fs/Makefile"
+    fi
+    if [ -f "fs/Kconfig" ] && ! grep -q 'fs/nomount/Kconfig' fs/Kconfig; then
+        echo 'source "fs/nomount/Kconfig"' >> fs/Kconfig
+        echo ">>> Added NoMount hook to fs/Kconfig"
+    fi
+fi
 
-# build.config.*
+echo ">>> Neutralizing ABI checks & trimming for 6.6..."
 for cfg in build.config.gki.aarch64 build.config.gki build.config.rodin build.config.*; do
     [ -f "$cfg" ] || continue
     sed -i 's/^TRIM_NONLISTED_KMI=.*/TRIM_NONLISTED_KMI=n/' "$cfg" 2>/dev/null || true
     sed -i 's/^KMI_SYMBOL_LIST_STRICT_MODE=.*/KMI_SYMBOL_LIST_STRICT_MODE=n/' "$cfg" 2>/dev/null || true
 done
 
-# stamp.bzl (Kleaf)
 if [ -f "build/kernel/kleaf/impl/stamp.bzl" ]; then
     sed -i "s/stable_scmversion_cmd = _get_status_at_path.*/stable_scmversion_cmd = \"echo -g${OFFICIAL_HASH:-local}\"/g" build/kernel/kleaf/impl/stamp.bzl
     sed -i "s/-maybe-dirty//g" build/kernel/kleaf/impl/stamp.bzl
-    echo "  -> Patched stamp.bzl"
 fi
 
-# kernel.bzl (Kleaf trim flag)
 if [ -f "build/kernel/kleaf/impl/kernel.bzl" ]; then
     sed -i 's/trim_kernel_build=.*/trim_kernel_build = False,/g' build/kernel/kleaf/impl/kernel.bzl 2>/dev/null || true
 fi
 
-# === 7. Ringkasan ===
 echo ">>> Injected config summary:"
-grep -E '^(CONFIG_KSU|CONFIG_NOMOUNT|CONFIG_TCP_CONG_BBR|CONFIG_TCP_CONG_CAKE|CONFIG_LSM)=' "$DEFCONFIG" || true
+grep -E '^(CONFIG_KSU|CONFIG_NOMOUNT|CONFIG_TCP_CONG_BBR|CONFIG_TCP_CONG_CAKE|CONFIG_LSM|CONFIG_WERROR)=' "$DEFCONFIG" || true
 
 echo ">>> Kconfig berhasil dikonfigurasi."
 cd - >/dev/null
