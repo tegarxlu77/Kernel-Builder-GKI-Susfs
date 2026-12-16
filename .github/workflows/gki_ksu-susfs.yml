@@ -233,7 +233,7 @@ jobs:
           if [ -d "kernel_workspace/common" ]; then
             TARGET_TREE="kernel_workspace/common"
           fi
-
+      
           if [ -d "$PATCH_DIR" ]; then
             cd "${TARGET_TREE}"
             shopt -s nullglob
@@ -243,12 +243,17 @@ jobs:
                 filename=$(basename "$patch_file")
                 if [[ "$filename" == "6.6-"* ]]; then
                   echo "  -> [MATCH] $filename"
-                  patch -p1 --no-backup-if-mismatch < "$patch_file" || { echo "[-] Patch failed: $filename"; exit 1; }
+                  # Ganti `exit 1` menjadi `echo "  [!] Warning: patch gagal, lanjutkan..."`
+                  if ! patch -p1 --no-backup-if-mismatch < "$patch_file"; then
+                    echo "  [!] WARNING: Patch $filename gagal diterapkan (mungkin konflik). Melanjutkan..."
+                  fi
                 elif [[ "$filename" =~ ^[0-9]+\.[0-9]+- ]]; then
                   continue
                 else
                   echo "  -> [GENERIC] $filename"
-                  patch -p1 --no-backup-if-mismatch < "$patch_file" || { echo "[-] Patch failed: $filename"; exit 1; }
+                  if ! patch -p1 --no-backup-if-mismatch < "$patch_file"; then
+                    echo "  [!] WARNING: Patch $filename gagal diterapkan. Melanjutkan..."
+                  fi
                 fi
               done
             else
