@@ -1,101 +1,164 @@
 #!/usr/bin/env bash
-# scripts/configure_kconfigs.sh
+# scripts/configure_kconfigs.sh — RODIN-Kernel 6.6 (single-tree & common-tree)
 set -euo pipefail
 
 ENABLE_NOMOUNT=${ENABLE_NOMOUNT:-false}
 ENABLE_NET_OPTS=${ENABLE_NET_OPTS:-false}
-BASE_VER=${BASE_VER:-}
+INTEGRATE_FINASU=${INTEGRATE_FINASU:-true}
 
-COMBINED_FRAG="$(pwd)/tools/custom_combined.fragment"
-> "$COMBINED_FRAG" # Initialize empty file
+# 1. Deteksi root kernel secara otomatis
+if [ -d "kernel_workspace/common" ] && [ -f "kernel_workspace/common/Makefile" ]; then
+    KERNEL_ROOT="kernel_workspace/common"
+    IS_COMMON=true
+else
+    KERNEL_ROOT="kernel_workspace"
+    IS_COMMON=false
+fi
 
-echo "=== Configuring Kconfigs & ABI Neutralization for Kernel $BASE_VER ==="
+echo "=== Configuring Kconfigs & ABI Neutralization for Kernel 6.6 ==="
+echo ">>> Kernel root terdeteksi: ${KERNEL_ROOT} (IS_COMMON=${IS_COMMON})"
 
-cd kernel_workspace
+cd "${KERNEL_ROOT}"
 
-# 1. NEUTRALIZE LEGACY ABI PROTECTED EXPORTS (modpost bypass for 5.10-6.6)
-for f in common/android/abi_gki_protected_exports* android/abi_gki_protected_exports*; do
-    [ -f "$f" ] && > "$f" || true
+# 2. Kumpulkan fragment custom (jika ada) atau buat dinamis
+FRAGMENT_SRC=""
+for f in "../tools/custom_combined.fragment" "../../tools/custom_combined.fragment" \
+         "../tools/custom.fragment" "../../tools/custom.fragment"; do
+    if [ -f "$f" ]; then
+        FRAGMENT_SRC="$f"
+        break
+    fi
 done
 
-cd common
+TMP_FRAGMENT="$(mktemp)"
+trap 'rm -f "$TMP_FRAGMENT"' EXIT
 
-    # 2. NEUTRALIZE STRICT SYMBOL LISTS & TRIMMING (ABI Bouncer Bypass)
-    case "$BASE_VER" in
-        5.10)
-            echo ">>> Maintaining stock ABI/KMI strictness for 5.10 (Untouched to prevent bootloops)..."
-            ;;
-        5.15)
-            echo ">>> Disabling strict ABI mode & trimming in legacy configs and BUILD.bazel for 5.15..."
-            sed -i 's/KMI_SYMBOL_LIST_STRICT_MODE=1/KMI_SYMBOL_LIST_STRICT_MODE=0/g' build.config.* 2>/dev/null || true
-            sed -i 's/TRIM_NONLISTED_KMI=1/TRIM_NONLISTED_KMI=0/g' build.config.* 2>/dev/null || true
+if [ -n "$FRAGMENT_SRC" ]; then
+    echo ">>> Menggunakan fragment yang ada: ${FRAGMENT_SRC}"
+    cat "$FRAGMENT_SRC" > "$TMP_FRAGMENT"
+else
+    echo ">>> Tidak ada fragment eksternal; membuat fragment dinamis..."
+    : > "$TMP_FRAGMENT"
+fi
 
-            if grep -q 'name = "kernel_aarch64",' BUILD.bazel; then
-                sed -i '/name = "kernel_aarch64",/a \    kmi_symbol_list_strict_mode = False,\n    trim_nonlisted_kmi = False,' BUILD.bazel
-            fi
-            ;;
-        6.1|6.6|6.12)
-            echo ">>> Disabling strict ABI mode in BUILD.bazel for $BASE_VER..."
-            sed -i -E 's/(["\x27]?kmi_symbol_list_strict_mode["\x27]?[[:space:]]*[:=][[:space:]]*)True/\1False/g' BUILD.bazel 2>/dev/null || true
-            ;;
-        *)
-            echo ">>> No strict mode sed required for $BASE_VER."
-            ;;
-    esac
-    
-    # 3. DYNAMIC FRAGMENT ASSEMBLY
-    if [ "$ENABLE_NOMOUNT" = "true" ] && [ -f "../../tools/nomount.fragment" ]; then
-        echo ">>> Appending NoMount Kconfigs..."
-        cat "../../tools/nomount.fragment" >> "$COMBINED_FRAG"
-        echo "" >> "$COMBINED_FRAG"
+# Pastikan konfigurasi FinaSU / SUSFS masuk
+if [ "$INTEGRATE_FINASU" = "true" ]; then
+    echo ">>> Menambahkan konfigurasi FinaSU + SUSFS ke fragment..."
+    cat << 'EOF' >> "$TMP_FRAGMENT"
+CONFIG_KSU=y
+CONFIG_KSU_SUSFS=y
+CONFIG_KSU_SUSFS_SUS_PATH=y
+CONFIG_KSU_SUSFS_SUS_MOUNT=y
+CONFIG_KSU_SUSFS_SUS_KSTAT=y
+CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+CONFIG_KSU_SUSFS_ENABLE_LOG=y
+CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+CONFIG_KSU_SUSFS_SUS_MAP=y
+EOF
+fi
+
+# Tambahkan NoMount & Network opts jika diaktifkan
+if [ "$ENABLE_NOMOUNT" = "true" ]; then
+    echo ">>> Menambahkan konfigurasi NoMount..."
+    cat << 'EOF' >> "$TMP_FRAGMENT"
+CONFIG_NOMOUNT=y
+EOF
+fi
+
+if [ "$ENABLE_NET_OPTS" = "true" ]; then
+    echo ">>> Menambahkan optimasi jaringan (BBR, CAKE, FastOpen, ECN)..."
+    cat << 'EOF' >> "$TMP_FRAGMENT"
+CONFIG_TCP_CONG_BBR=y
+CONFIG_TCP_CONG_CAKE=y
+CONFIG_NET_SCH_CAKE=y
+CONFIG_TCP_FASTOPEN=y
+CONFIG_TCP_FASTOPEN_CLIENT=y
+CONFIG_TCP_FASTOPEN_SERVER=y
+CONFIG_TCP_ECN=y
+CONFIG_TCP_ECN_FALLBACK=y
+EOF
+fi
+
+# 3. Cari defconfig utama secara lebih luas (termasuk HyperOS/RODIN)
+DEFCONFIG=""
+for candidate in \
+    arch/arm64/configs/rodin_defconfig \
+    arch/arm64/configs/gki_defconfig \
+    arch/arm64/configs/hyperos_defconfig \
+    arch/arm64/configs/vendor/rodin_defconfig \
+    arch/arm64/configs/vendor/gki_defconfig \
+    arch/arm64/configs/vendor/hyperos_defconfig; do
+    if [ -f "$candidate" ]; then
+        DEFCONFIG="$candidate"
+        break
     fi
+done
 
-    if [ "$ENABLE_NET_OPTS" = "true" ] && [ -f "../../tools/net_opts.fragment" ]; then
-        echo ">>> Appending Network Optimization Kconfigs..."
-        cat "../../tools/net_opts.fragment" >> "$COMBINED_FRAG"
-        echo "" >> "$COMBINED_FRAG"
+# Fallback: ambil defconfig pertama yang cocok
+if [ -z "$DEFCONFIG" ]; then
+    DEFCONFIG=$(find arch/arm64/configs -maxdepth 2 -type f -name '*defconfig' 2>/dev/null | head -n 1 || true)
+fi
+
+if [ -z "$DEFCONFIG" ] || [ ! -f "$DEFCONFIG" ]; then
+    echo "[-] ERROR: Tidak ada defconfig ditemukan di arch/arm64/configs/"
+    exit 1
+fi
+echo ">>> Defconfig utama: ${DEFCONFIG}"
+
+# 4. Gabungkan isi fragment ke defconfig (aman untuk build.sh / make / Kleaf)
+while IFS= read -r line || [ -n "$line" ]; do
+    # Lewati komentar/kosong
+    [[ "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ -z "${line// }" ]] && continue
+    key="${line%%=*}"
+    # Hapus definisi lama dengan key yang sama, lalu tambahkan yang baru
+    sed -i "/^${key}=/d" "$DEFCONFIG"
+    echo "$line" >> "$DEFCONFIG"
+done < "$TMP_FRAGMENT"
+
+# Pastikan LSM memuat kernelsu (KSU/FinaSU)
+if ! grep -q 'kernelsu' "$DEFCONFIG"; then
+    if grep -q '^CONFIG_LSM=' "$DEFCONFIG"; then
+        sed -i 's/^CONFIG_LSM="\(.*\)"/CONFIG_LSM="\1,kernelsu"/' "$DEFCONFIG"
+    else
+        echo 'CONFIG_LSM="landlock,lockdown,yama,integrity,selinux,bpf,kernelsu"' >> "$DEFCONFIG"
     fi
-    
-    # 4. INTEGRATE COMBINED KCONFIG FRAGMENT
-    if [ -s "$COMBINED_FRAG" ]; then
-        
-        if [ "$ENABLE_NOMOUNT" = "true" ]; then
-            echo ">>> Dynamically wiring NoMount hooks into VFS tree..."
-            grep -q "nomount" fs/Makefile || echo 'obj-$(CONFIG_NOMOUNT)		+= nomount/' >> fs/Makefile
-            grep -q "nomount" fs/Kconfig || echo 'source "fs/nomount/Kconfig"' >> fs/Kconfig
-        fi
+    echo "  -> Menambahkan kernelsu ke CONFIG_LSM"
+fi
 
-        case "$BASE_VER" in
-            5.10)
-                echo ">>> Injecting Legacy 5.10 Kconfig Fragment..."
-                cp "$COMBINED_FRAG" arch/arm64/configs/custom_legacy.fragment
-                echo 'EXTRA_DEFCONFIG_FRAGMENTS="custom_legacy.fragment"' >> build.config.gki.aarch64
-                ;;
-            5.15)
-                echo ">>> Injecting Bazel 5.15 Kconfig Fragment via legacy build.config..."
-                cp "$COMBINED_FRAG" arch/arm64/configs/custom_legacy.fragment
-                echo 'EXTRA_DEFCONFIG_FRAGMENTS="custom_legacy.fragment"' >> build.config.gki.aarch64
-                ;;
-            6.1)
-                echo ">>> Injecting Bazel 6.1 Kconfig Fragment..."
-                cp "$COMBINED_FRAG" custom_fragment
-                sed -i '/name = "kernel_aarch64",/a \    post_defconfig_fragments = ["custom_fragment"],' BUILD.bazel
-                ;;
-            *)
-                echo ">>> Injecting Bazel 6.6+ Kconfig Fragment..."
-                cp "$COMBINED_FRAG" custom_fragment
-                
-                if grep -q '"kernel_aarch64": {' BUILD.bazel; then
-                    sed -i '/"kernel_aarch64": {/a \        "defconfig_fragments": ["custom_fragment"],' BUILD.bazel
-                elif grep -q 'name = "kernel_aarch64",' BUILD.bazel; then
-                    sed -i '/name = "kernel_aarch64",/a \    post_defconfig_fragments = ["custom_fragment"],' BUILD.bazel
-                else
-                    echo "[-] ERROR: Could not find kernel_aarch64 injection point in BUILD.bazel!"
-                    exit 1
-                fi
-                ;;
-        esac
-    fi
+# Pastikan config wajib KSU/SUSFS/NoMount aktif
+for req in CONFIG_KALLSYMS CONFIG_KPROBES CONFIG_MODULES; do
+    grep -q "^${req}=y" "$DEFCONFIG" || echo "${req}=y" >> "$DEFCONFIG"
+done
 
-cd ../..
-echo ">>> Configuration complete."
+# 5. Neutralisasi ABI check & trimming untuk 6.6 (Kleaf/Bazel & build.sh)
+echo ">>> Menetralkan ABI check & trimming untuk 6.6..."
+
+# a) build.config.* (build.sh / Kleaf)
+for cfg in build.config.gki.aarch64 build.config.gki.aarch64.* build.config.*; do
+    [ -f "$cfg" ] || continue
+    sed -i 's/^TRIM_NONLISTED_KMI=.*/TRIM_NONLISTED_KMI=n/' "$cfg" 2>/dev/null || true
+    sed -i 's/^KMI_SYMBOL_LIST_STRICT_MODE=.*/KMI_SYMBOL_LIST_STRICT_MODE=n/' "$cfg" 2>/dev/null || true
+    sed -i 's/^ABI_DEFINITION=.*/ABI_DEFINITION=/' "$cfg" 2>/dev/null || true
+done
+
+# b) stamp.bzl (Kleaf) — matikan version dirty/trim & ABI
+if [ -f "build/kernel/kleaf/impl/stamp.bzl" ]; then
+    sed -i "s/stable_scmversion_cmd = _get_status_at_path.*/stable_scmversion_cmd = \"echo -g${OFFICIAL_HASH:-local}\"/g" build/kernel/kleaf/impl/stamp.bzl
+    sed -i "s/-maybe-dirty//g" build/kernel/kleaf/impl/stamp.bzl
+    echo "  -> Patched stamp.bzl"
+fi
+
+# c) Bazel dictionary / Kleaf config patch (jika ada)
+if [ -f "build/kernel/kleaf/impl/kernel.bzl" ]; then
+    sed -i 's/trim_kernel_build=.*/trim_kernel_build = False,/g' build/kernel/kleaf/impl/kernel.bzl 2>/dev/null || true
+fi
+
+# 6. Validasi defconfig akhir
+echo ">>> Ringkasan konfigurasi yang disuntikkan:"
+grep -E '^(CONFIG_KSU|CONFIG_NOMOUNT|CONFIG_TCP_CONG_BBR|CONFIG_TCP_CONG_CAKE|CONFIG_LSM)=' "$DEFCONFIG" || true
+
+echo ">>> Kconfig berhasil dikonfigurasi untuk Kernel 6.6."
+cd - >/dev/null
