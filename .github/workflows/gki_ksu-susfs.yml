@@ -144,7 +144,7 @@ jobs:
           chmod +x scripts/configure_kconfigs.sh
           ./scripts/configure_kconfigs.sh
 
-      - name: Inject User Source Files
+       - name: Inject User Source Files
   if: inputs.enable_nomount != 'No' || inputs.enable_net_opts == true
   env:
     NOMOUNT_MODE: ${{ inputs.enable_nomount }}
@@ -186,7 +186,7 @@ jobs:
       echo "  -> Source disuntikkan ke ${TARGET_TREE}"
     fi
     
-  - name: Apply User Patches
+    - name: Apply User Patches
   if: inputs.enable_net_opts == true
   run: |
     PATCH_DIR="$(pwd)/tools/user_patches"
