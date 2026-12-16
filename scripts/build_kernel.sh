@@ -1,142 +1,195 @@
 #!/usr/bin/env bash
-# scripts/build_kernel.sh — Hanya kernel 6.6, auto-detect Kleaf / build.sh / Make
+# scripts/build_kernel.sh — RODIN-Kernel 6.6 build (auto-detect build method)
 set -euo pipefail
 
 ENABLE_NOMOUNT=${ENABLE_NOMOUNT:-false}
 ENABLE_NET_OPTS=${ENABLE_NET_OPTS:-false}
 BASE_VER="6.6"
 
-echo "=== Initializing Execution Engine (Kernel 6.6 only) ==="
+echo "=== Initializing Build Engine (Kernel 6.6 only) ==="
 
-# Deteksi root kernel
-if [ -d "kernel_workspace/common" ]; then
+# === 1. Deteksi root ===
+if [ -d "kernel_workspace/common" ] && [ -f "kernel_workspace/common/Makefile" ]; then
     KERNEL_ROOT="kernel_workspace/common"
-    IS_COMMON_TREE=true
+    IS_COMMON=true
 else
     KERNEL_ROOT="kernel_workspace"
-    IS_COMMON_TREE=false
+    IS_COMMON=false
 fi
 
 mkdir -p out out/dist
 
+# === 2. Timestamp & suffix ===
 BUILD_TIMESTAMP="$(LC_ALL=C date -u -d "@${OFFICIAL_DATE}" '+%a %b %e %H:%M:%S UTC %Y')"
 echo ">>> Target Build Timestamp: ${BUILD_TIMESTAMP}"
 echo ">>> Target Release Suffix : -g${OFFICIAL_HASH}"
 
 cd "${KERNEL_ROOT}"
 
-# 1. Stamping versi & timestamp untuk 6.6
-if [ -f "build/kernel/kleaf/impl/stamp.bzl" ]; then
-    sed -i "s/stable_scmversion_cmd = _get_status_at_path.*/stable_scmversion_cmd = \"echo -g${OFFICIAL_HASH}\"/g" build/kernel/kleaf/impl/stamp.bzl
-    sed -i "s/-maybe-dirty//g" build/kernel/kleaf/impl/stamp.bzl
-    echo "  -> Patched stamp.bzl untuk 6.6"
-fi
+# === 3. Stamp versi & timestamp ===
+echo ">>> Hard-stamping release suffix and timestamp..."
 
-if [ -f "init/Makefile" ] && grep -q "^build-timestamp =" init/Makefile; then
+# Timestamp (6.6 memakai common/init/Makefile atau scripts/mkcompile_h)
+if [ -f "init/Makefile" ] && grep -q "^build-timestamp =" init/Makefile 2>/dev/null; then
     sed -i "s|^build-timestamp = .*|build-timestamp = ${BUILD_TIMESTAMP}|g" init/Makefile
+    echo "  -> Patched init/Makefile"
 elif [ -f "scripts/mkcompile_h" ]; then
-    sed -i "s|TIMESTAMP=\$KBUILD_BUILD_TIMESTAMP|TIMESTAMP=\"${BUILD_TIMESTAMP}\"|g" scripts/mkcompile_h
-    sed -i "s|TIMESTAMP=\`date\`|TIMESTAMP=\"${BUILD_TIMESTAMP}\"|g" scripts/mkcompile_h
+    sed -i "s|TIMESTAMP=\$KBUILD_BUILD_TIMESTAMP|TIMESTAMP=\"${BUILD_TIMESTAMP}\"|g" scripts/mkcompile_h 2>/dev/null || true
+    sed -i "s|TIMESTAMP=\`date\`|TIMESTAMP=\"${BUILD_TIMESTAMP}\"|g" scripts/mkcompile_h 2>/dev/null || true
+    echo "  -> Patched scripts/mkcompile_h"
 fi
 
-# 2. Tentukan metode build
+# Release suffix di setlocalversion
+if [ -f "scripts/setlocalversion" ]; then
+    sed -i 's/echo "\$res"/res="${res%%-g*}"; res="${res%-maybe-dirty}"; res="${res%-dirty}"; echo "${res}-g'"${OFFICIAL_HASH}"'"/g' scripts/setlocalversion 2>/dev/null || true
+    echo "  -> Patched scripts/setlocalversion"
+fi
+
+# Tandai repo clean agar versi tidak -dirty
+if [ -d .git ]; then
+    git ls-files -m | xargs -r git update-index --assume-unchanged 2>/dev/null || true
+fi
+
+cd ..
+
+# === 4. Pilih metode build ===
 BUILT=false
 
-# Opsi A: Kleaf (jika ada common/ dan tools/bazel)
-if [ "$IS_COMMON_TREE" = "true" ] && [ -f "tools/bazel" ]; then
-    echo ">>> Metode build: Kleaf/Bazel (common tree)"
+# Metode 1: build/build.sh (khas Xiaomi/GKI)
+if [ -f "kernel_workspace/build/build.sh" ]; then
+    echo ">>> Method 1: build/build.sh"
+    cd kernel_workspace
+    export DIST_DIR="$(pwd)/out/dist"
+    export SOURCE_DATE_EPOCH="$OFFICIAL_DATE"
+    export KBUILD_BUILD_TIMESTAMP="$BUILD_TIMESTAMP"
+    export EXTRA_LINUX_VERSION="-g${OFFICIAL_HASH}"
+
+    if [ "$IS_COMMON" = "true" ]; then
+        export KERNEL_DIR="common"
+    else
+        export KERNEL_DIR="."
+    fi
+
+    BUILD_CONFIG=""
+    for cfg in build.config.gki.aarch64 build.config.gki build.config.rodin build.config.hyperos; do
+        if [ -f "$cfg" ]; then
+            BUILD_CONFIG="$cfg"
+            break
+        fi
+    done
+    if [ -z "$BUILD_CONFIG" ]; then
+        echo "[-] No build.config.* found at root of kernel_workspace"
+        exit 1
+    fi
+    export BUILD_CONFIG
+    echo "  Using BUILD_CONFIG=$BUILD_CONFIG"
+
+    bash build/build.sh
+    BUILT=true
     cd ..
-    tools/bazel run --config=stamp --notrim \
+fi
+
+# Metode 2: Kleaf/Bazel
+if [ "$BUILT" = "false" ] && [ -f "kernel_workspace/tools/bazel" ]; then
+    echo ">>> Method 2: Kleaf/Bazel"
+    cd kernel_workspace
+
+    # Cari target kernel dist
+    TARGET="//common:kernel_aarch64_dist"
+    if [ "$IS_COMMON" = "false" ]; then
+        TARGET="//:kernel_aarch64_dist"
+    fi
+
+    tools/bazel run --config=stamp \
+      --notrim \
       --action_env=SOURCE_DATE_EPOCH="$OFFICIAL_DATE" \
       --action_env=KBUILD_BUILD_TIMESTAMP="$BUILD_TIMESTAMP" \
       --action_env=STABLE_BUILD_VERSION="-g$OFFICIAL_HASH" \
       --action_env=KLEAF_KERNEL_BUILD_VERSION="-g$OFFICIAL_HASH" \
       --action_env=KLEAF_SKIP_ABI_CHECKS=true \
       --action_env=KLEAF_USER=android-build \
-      //common:kernel_aarch64_dist -- --destdir=out/dist
+      "$TARGET" -- --destdir=out/dist
+
     BUILT=true
+    cd ..
 fi
 
-# Opsi B: build/build.sh (legacy/hermetic)
-if [ "$BUILT" = "false" ] && [ -f "../build/build.sh" ]; then
-    echo ">>> Metode build: build/build.sh"
-    export DIST_DIR="$(pwd)/out/dist"
-    export KERNEL_DIR="."
-    export BUILD_CONFIG="build.config.gki.aarch64"
-    export SOURCE_DATE_EPOCH="$OFFICIAL_DATE"
-    export KBUILD_BUILD_TIMESTAMP="$BUILD_TIMESTAMP"
-    export EXTRA_LINUX_VERSION="-g${OFFICIAL_HASH}"
-    bash ../build/build.sh
-    BUILT=true
-elif [ "$BUILT" = "false" ] && [ -f "build/build.sh" ]; then
-    echo ">>> Metode build: build/build.sh (root)"
-    export DIST_DIR="$(pwd)/out/dist"
-    export SOURCE_DATE_EPOCH="$OFFICIAL_DATE"
-    export KBUILD_BUILD_TIMESTAMP="$BUILD_TIMESTAMP"
-    export EXTRA_LINUX_VERSION="-g${OFFICIAL_HASH}"
-    bash build/build.sh
-    BUILT=true
-fi
-
-# Opsi C: Direct Make (single-tree HyperOS / custom kernel)
+# Metode 3: Direct make (LLVM)
 if [ "$BUILT" = "false" ]; then
-    echo ">>> Metode build: Direct Make (single-tree)"
+    echo ">>> Method 3: Direct make (LLVM=1)"
+    cd "${KERNEL_ROOT}"
     export ARCH=arm64
     export SUBARCH=arm64
-    export CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}"
+    export LLVM=1
+    export LLVM_IAS=1
     export KBUILD_BUILD_TIMESTAMP="$BUILD_TIMESTAMP"
     export KBUILD_BUILD_USER="android-build"
     export KBUILD_BUILD_HOST="github-actions"
     export LOCALVERSION="-g${OFFICIAL_HASH}"
 
-    DEFCONFIG=""
-    for c in arch/arm64/configs/gki_defconfig arch/arm64/configs/rodin_defconfig; do
-        [ -f "$c" ] && DEFCONFIG="$c" && break
-    done
-    [ -z "$DEFCONFIG" ] && { echo "[-] Defconfig tidak ditemukan"; exit 1; }
+    DEFCONFIG=$(find arch/arm64/configs -maxdepth 2 -name '*defconfig' 2>/dev/null | head -n 1 || true)
+    if [ -z "$DEFCONFIG" ]; then
+        echo "[-] No defconfig found for direct make"
+        exit 1
+    fi
+    echo "  Using defconfig: $DEFCONFIG"
 
+    mkdir -p out
     make O=out ARCH=arm64 "$(basename "$DEFCONFIG")"
     make O=out ARCH=arm64 -j$(nproc) Image
+    mkdir -p out/dist
     cp -f out/arch/arm64/boot/Image out/dist/Image
+
     BUILT=true
+    cd ..
 fi
 
-# 3. Ambil hasil Image
-IMAGE_PATH="$(find out/dist -type f -name 'Image' -print -quit || true)"
-[ -z "$IMAGE_PATH" ] && IMAGE_PATH="$(find out -type f -path '*/arch/arm64/boot/Image' -print -quit || true)"
+# === 5. Cari hasil Image ===
+IMAGE_PATH="$(find kernel_workspace/out/dist -type f -name 'Image' -print -quit 2>/dev/null || true)"
+[ -z "$IMAGE_PATH" ] && IMAGE_PATH="$(find kernel_workspace/out -type f -path '*arch/arm64/boot/Image' -print -quit 2>/dev/null || true)"
+[ -z "$IMAGE_PATH" ] && IMAGE_PATH="$(find kernel_workspace -type f -name 'Image' -print -quit 2>/dev/null || true)"
 
 if [ -z "${IMAGE_PATH}" ] || [ ! -f "${IMAGE_PATH}" ]; then
-    echo "[-] Tidak ada Image yang dihasilkan!" >&2
+    echo "[-] No compiled Image produced!" >&2
     exit 1
 fi
 
-echo ">>> Image dipilih: ${IMAGE_PATH}"
+echo ">>> Selected Image: ${IMAGE_PATH}"
 cp -f "${IMAGE_PATH}" out/Image
 
-echo ">>> Mengekstrak versi runtime kernel..."
-KERNEL_VERSION_STRING=$(strings out/Image | grep -E "Linux version [0-9]" | head -n 1 || true)
-[ -n "$KERNEL_VERSION_STRING" ] && echo "    $KERNEL_VERSION_STRING"
+echo ">>> Extracting kernel runtime version..."
+KV=$(strings out/Image | grep -E "Linux version [0-9]" | head -n 1 || true)
+[ -z "$KV" ] && KV=$(strings out/Image | grep -i "Linux version" | head -n 1 || true)
+[ -n "$KV" ] && echo "    $KV" || echo "    [!] Could not read banner"
 
-# 4. Validasi Kconfig
+# === 6. Kconfig validation report ===
 if [ "$ENABLE_NOMOUNT" = "true" ] || [ "$ENABLE_NET_OPTS" = "true" ]; then
-    echo "::group::Custom Kconfig Integration Report"
+    echo "::group::Custom Kconfig Validation Report"
     CONFIG_SRC=""
-    [ -f "out/dist/config.gz" ] && CONFIG_SRC="out/dist/config.gz"
-    [ -z "$CONFIG_SRC" ] && [ -f "out/.config" ] && CONFIG_SRC="out/.config"
-    [ -z "$CONFIG_SRC" ] && [ -f ".config" ] && CONFIG_SRC=".config"
+    for c in kernel_workspace/out/dist/config.gz kernel_workspace/out/.config kernel_workspace/.config; do
+        [ -f "$c" ] && CONFIG_SRC="$c" && break
+    done
+
     if [ -n "$CONFIG_SRC" ]; then
-        echo ">>> Sumber config: $CONFIG_SRC"
-        for CFG in CONFIG_NOMOUNT CONFIG_TCP_CONG_BBR CONFIG_TCP_CONG_CAKE CONFIG_TCP_FASTOPEN; do
+        echo ">>> Source: $CONFIG_SRC"
+        echo "----------------------------------------------"
+        for CFG in CONFIG_KSU CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_SUS_PATH CONFIG_NOMOUNT \
+                   CONFIG_TCP_CONG_BBR CONFIG_TCP_CONG_CAKE CONFIG_TCP_FASTOPEN; do
             if [[ "$CONFIG_SRC" == *.gz ]]; then
                 VAL=$(zgrep -E "^${CFG}=" "$CONFIG_SRC" | cut -d'=' -f2 || true)
             else
                 VAL=$(grep -E "^${CFG}=" "$CONFIG_SRC" | cut -d'=' -f2 || true)
             fi
-            [ "$VAL" = "y" ] && printf "  [ PASS ] %-30s = y\n" "$CFG" || printf "  [ DROP ] %-30s = MISSING\n" "$CFG"
+            case "$VAL" in
+                y) printf "  [ PASS ] %-40s = %s\n" "$CFG" "$VAL" ;;
+                m) printf "  [ WARN ] %-40s = %s (Module)\n" "$CFG" "$VAL" ;;
+                *) printf "  [ DROP ] %-40s = MISSING\n" "$CFG" ;;
+            esac
         done
+    else
+        echo "[!] WARN: Could not locate compiled kernel config."
     fi
     echo "::endgroup::"
 fi
 
-cd ..
-echo ">>> Build selesai"
+echo ">>> Build execution completed"
