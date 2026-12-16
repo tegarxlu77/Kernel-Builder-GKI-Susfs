@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/build_kernel.sh — RODIN-Kernel 6.6 build (auto-detect build method)
+# scripts/build_kernel.sh — RODIN-Kernel 6.6 build (auto-detect build method + error log lengkap)
 set -euo pipefail
 
 ENABLE_NOMOUNT=${ENABLE_NOMOUNT:-false}
@@ -8,7 +8,6 @@ BASE_VER="6.6"
 
 echo "=== Initializing Build Engine (Kernel 6.6 only) ==="
 
-# === 1. Deteksi root ===
 if [ -d "kernel_workspace/common" ] && [ -f "kernel_workspace/common/Makefile" ]; then
     KERNEL_ROOT="kernel_workspace/common"
     IS_COMMON=true
@@ -19,17 +18,14 @@ fi
 
 mkdir -p out out/dist
 
-# === 2. Timestamp & suffix ===
 BUILD_TIMESTAMP="$(LC_ALL=C date -u -d "@${OFFICIAL_DATE}" '+%a %b %e %H:%M:%S UTC %Y')"
 echo ">>> Target Build Timestamp: ${BUILD_TIMESTAMP}"
 echo ">>> Target Release Suffix : -g${OFFICIAL_HASH}"
 
 cd "${KERNEL_ROOT}"
 
-# === 3. Stamp versi & timestamp ===
 echo ">>> Hard-stamping release suffix and timestamp..."
 
-# Timestamp (6.6 memakai common/init/Makefile atau scripts/mkcompile_h)
 if [ -f "init/Makefile" ] && grep -q "^build-timestamp =" init/Makefile 2>/dev/null; then
     sed -i "s|^build-timestamp = .*|build-timestamp = ${BUILD_TIMESTAMP}|g" init/Makefile
     echo "  -> Patched init/Makefile"
@@ -39,23 +35,16 @@ elif [ -f "scripts/mkcompile_h" ]; then
     echo "  -> Patched scripts/mkcompile_h"
 fi
 
-# Release suffix di setlocalversion
 if [ -f "scripts/setlocalversion" ]; then
     sed -i 's/echo "\$res"/res="${res%%-g*}"; res="${res%-maybe-dirty}"; res="${res%-dirty}"; echo "${res}-g'"${OFFICIAL_HASH}"'"/g' scripts/setlocalversion 2>/dev/null || true
     echo "  -> Patched scripts/setlocalversion"
 fi
 
-# Tandai repo clean agar versi tidak -dirty
-if [ -d .git ]; then
-    git ls-files -m | xargs -r git update-index --assume-unchanged 2>/dev/null || true
-fi
-
 cd ..
 
-# === 4. Pilih metode build ===
 BUILT=false
 
-# Metode 1: build/build.sh (khas Xiaomi/GKI)
+# Method 1: build/build.sh jika ada
 if [ -f "kernel_workspace/build/build.sh" ]; then
     echo ">>> Method 1: build/build.sh"
     cd kernel_workspace
@@ -63,43 +52,28 @@ if [ -f "kernel_workspace/build/build.sh" ]; then
     export SOURCE_DATE_EPOCH="$OFFICIAL_DATE"
     export KBUILD_BUILD_TIMESTAMP="$BUILD_TIMESTAMP"
     export EXTRA_LINUX_VERSION="-g${OFFICIAL_HASH}"
-
     if [ "$IS_COMMON" = "true" ]; then
         export KERNEL_DIR="common"
     else
         export KERNEL_DIR="."
     fi
-
     BUILD_CONFIG=""
     for cfg in build.config.gki.aarch64 build.config.gki build.config.rodin build.config.hyperos; do
-        if [ -f "$cfg" ]; then
-            BUILD_CONFIG="$cfg"
-            break
-        fi
+        [ -f "$cfg" ] && BUILD_CONFIG="$cfg" && break
     done
-    if [ -z "$BUILD_CONFIG" ]; then
-        echo "[-] No build.config.* found at root of kernel_workspace"
-        exit 1
-    fi
+    [ -z "$BUILD_CONFIG" ] && { echo "[-] No build.config.* found"; exit 1; }
     export BUILD_CONFIG
-    echo "  Using BUILD_CONFIG=$BUILD_CONFIG"
-
     bash build/build.sh
     BUILT=true
     cd ..
 fi
 
-# Metode 2: Kleaf/Bazel
+# Method 2: Kleaf/Bazel
 if [ "$BUILT" = "false" ] && [ -f "kernel_workspace/tools/bazel" ]; then
     echo ">>> Method 2: Kleaf/Bazel"
     cd kernel_workspace
-
-    # Cari target kernel dist
     TARGET="//common:kernel_aarch64_dist"
-    if [ "$IS_COMMON" = "false" ]; then
-        TARGET="//:kernel_aarch64_dist"
-    fi
-
+    [ "$IS_COMMON" = "false" ] && TARGET="//:kernel_aarch64_dist"
     tools/bazel run --config=stamp \
       --notrim \
       --action_env=SOURCE_DATE_EPOCH="$OFFICIAL_DATE" \
@@ -109,43 +83,94 @@ if [ "$BUILT" = "false" ] && [ -f "kernel_workspace/tools/bazel" ]; then
       --action_env=KLEAF_SKIP_ABI_CHECKS=true \
       --action_env=KLEAF_USER=android-build \
       "$TARGET" -- --destdir=out/dist
-
     BUILT=true
     cd ..
 fi
 
-# Method 3: Direct make (LLVM=1)
+# Method 3: Direct Make (LLVM=1)
 if [ "$BUILT" = "false" ]; then
     echo ">>> Method 3: Direct make (LLVM=1)"
     cd "${KERNEL_ROOT}"
+
     export ARCH=arm64
     export SUBARCH=arm64
     export LLVM=1
     export LLVM_IAS=1
+    export CC=clang
+    export LD=ld.lld
+    export AR=llvm-ar
+    export NM=llvm-nm
+    export OBJCOPY=llvm-objcopy
+    export OBJDUMP=llvm-objdump
+    export STRIP=llvm-strip
+    export READELF=llvm-readelf
+    export HOSTCC=clang
+    export HOSTCXX=clang++
     export HOSTLD=ld.lld
+    export HOSTAR=llvm-ar
+    export CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}"
     export KBUILD_BUILD_TIMESTAMP="$BUILD_TIMESTAMP"
     export KBUILD_BUILD_USER="android-build"
     export KBUILD_BUILD_HOST="github-actions"
     export LOCALVERSION="-g${OFFICIAL_HASH}"
+    export KCFLAGS="-Wno-error"
 
-    DEFCONFIG=$(find arch/arm64/configs -maxdepth 2 -name '*defconfig' 2>/dev/null | head -n 1 || true)
-    if [ -z "$DEFCONFIG" ]; then
+    DEFCONFIG=""
+    if [ -f /tmp/selected_defconfig.txt ]; then
+        DEFCONFIG=$(cat /tmp/selected_defconfig.txt)
+    fi
+    if [ -z "$DEFCONFIG" ] || [ ! -f "$DEFCONFIG" ]; then
+        while IFS= read -r candidate; do
+            [ -n "$candidate" ] && DEFCONFIG="$candidate" && break
+        done < <(find arch/arm64/configs -maxdepth 3 -type f \( \
+            -name '*rodin*defconfig*' -o \
+            -name '*hyperos*defconfig*' -o \
+            -name 'vendor/*defconfig*' -o \
+            -name '*xiaomi*defconfig*' -o \
+            -name 'gki_defconfig' -o \
+            -name '*gki*defconfig*' \
+            \) 2>/dev/null | sort)
+    fi
+    if [ -z "$DEFCONFIG" ] || [ ! -f "$DEFCONFIG" ]; then
+        DEFCONFIG=$(find arch/arm64/configs -maxdepth 2 -name '*defconfig' 2>/dev/null | head -n 1 || true)
+    fi
+    if [ -z "$DEFCONFIG" ] || [ ! -f "$DEFCONFIG" ]; then
         echo "[-] No defconfig found for direct make"
         exit 1
     fi
     echo "  Using defconfig: $DEFCONFIG"
 
+    rm -rf out
     mkdir -p out
-    make O=out ARCH=arm64 "$(basename "$DEFCONFIG")"
-    make O=out ARCH=arm64 -j$(nproc) Image
+
+    LOG_FILE="$(pwd)/../out/build.log"
+
+    echo ">>> Running make defconfig..."
+    make O=out ARCH=arm64 "$(basename "$DEFCONFIG")" 2>&1 | tee "$LOG_FILE"
+
+    echo ">>> Running olddefconfig..."
+    make O=out ARCH=arm64 olddefconfig 2>&1 | tee -a "$LOG_FILE"
+
+    echo ">>> Compiling Image..."
+    if ! make O=out ARCH=arm64 -j"$(nproc)" Image 2>&1 | tee -a "$LOG_FILE"; then
+        echo ""
+        echo "======================================================"
+        echo "  BUILD FAILED — ACTUAL ERROR LINES (TAIL)            "
+        echo "======================================================"
+        grep -nE "error:|fatal error:|ld\.lld:|clang: error|Error [0-9]|No rule to make|undefined symbol|BTF|pahole" "$LOG_FILE" | tail -n 60 || true
+        echo "======================================================"
+        echo "Full log saved at: $LOG_FILE"
+        exit 1
+    fi
+
     mkdir -p out/dist
     cp -f out/arch/arm64/boot/Image out/dist/Image
+    cp -f out/arch/arm64/boot/Image.gz out/dist/Image.gz 2>/dev/null || true
 
     BUILT=true
     cd ..
 fi
 
-# === 5. Cari hasil Image ===
 IMAGE_PATH="$(find kernel_workspace/out/dist -type f -name 'Image' -print -quit 2>/dev/null || true)"
 [ -z "$IMAGE_PATH" ] && IMAGE_PATH="$(find kernel_workspace/out -type f -path '*arch/arm64/boot/Image' -print -quit 2>/dev/null || true)"
 [ -z "$IMAGE_PATH" ] && IMAGE_PATH="$(find kernel_workspace -type f -name 'Image' -print -quit 2>/dev/null || true)"
@@ -163,7 +188,6 @@ KV=$(strings out/Image | grep -E "Linux version [0-9]" | head -n 1 || true)
 [ -z "$KV" ] && KV=$(strings out/Image | grep -i "Linux version" | head -n 1 || true)
 [ -n "$KV" ] && echo "    $KV" || echo "    [!] Could not read banner"
 
-# === 6. Kconfig validation report ===
 if [ "$ENABLE_NOMOUNT" = "true" ] || [ "$ENABLE_NET_OPTS" = "true" ]; then
     echo "::group::Custom Kconfig Validation Report"
     CONFIG_SRC=""
