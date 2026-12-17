@@ -17,7 +17,7 @@ on:
         description: "Inject NoMount VFS module"
         required: false
         type: choice
-        default: "stable"
+        default: "Stable"
         options:
           - "No"
           - "Stable"
