@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/configure_kconfigs.sh — RODIN-Kernel 6.6 + SUSFS
+# scripts/configure_kconfigs.sh — RODIN-Kernel 6.6 (auto-detect single-tree / common-tree)
 set -euo pipefail
 
 ENABLE_NOMOUNT=${ENABLE_NOMOUNT:-false}
@@ -19,6 +19,9 @@ echo ">>> Kernel root: ${KERNEL_ROOT} (IS_COMMON=${IS_COMMON})"
 
 cd "${KERNEL_ROOT}"
 
+echo ">>> Listing available defconfigs:"
+find arch/arm64/configs -maxdepth 3 -type f -name '*defconfig*' 2>/dev/null || true
+
 FRAGMENT_SRC=""
 for f in "../tools/custom_combined.fragment" "../../tools/custom_combined.fragment" \
          "../tools/custom.fragment" "../../tools/custom.fragment"; do
@@ -35,10 +38,10 @@ if [ -n "$FRAGMENT_SRC" ]; then
     echo ">>> Using external fragment: ${FRAGMENT_SRC}"
     cp "$FRAGMENT_SRC" "$TMP_FRAGMENT"
 else
+    echo ">>> No external fragment; creating dynamic one"
     : > "$TMP_FRAGMENT"
 fi
 
-# === FinaSU + SUSFS configs ===
 if [ "$INTEGRATE_FINASU" = "true" ]; then
     echo ">>> Appending FinaSU + SUSFS config"
     cat << 'EOF' >> "$TMP_FRAGMENT"
@@ -57,10 +60,12 @@ EOF
 fi
 
 if [ "$ENABLE_NOMOUNT" = "true" ]; then
+    echo ">>> Appending NoMount config"
     echo "CONFIG_NOMOUNT=y" >> "$TMP_FRAGMENT"
 fi
 
 if [ "$ENABLE_NET_OPTS" = "true" ]; then
+    echo ">>> Appending network optimizations"
     cat << 'EOF' >> "$TMP_FRAGMENT"
 CONFIG_TCP_CONG_BBR=y
 CONFIG_TCP_CONG_CAKE=y
@@ -73,7 +78,7 @@ CONFIG_TCP_ECN_FALLBACK=y
 EOF
 fi
 
-# Build stabilizers
+# Stabilisasi build Direct Make (hindari error BTF/pahole, ZSTD, WERROR, DWARF)
 cat << 'EOF' >> "$TMP_FRAGMENT"
 CONFIG_WERROR=n
 CONFIG_MODULE_COMPRESS_NONE=y
@@ -81,8 +86,8 @@ CONFIG_DEBUG_INFO_BTF=n
 CONFIG_GENDWARFKSYMS=n
 EOF
 
-# === Cari defconfig ===
 DEFCONFIG=""
+# Prioritaskan defconfig RODIN/HyperOS/GKI sebelum generic defconfig
 while IFS= read -r candidate; do
     [ -n "$candidate" ] && DEFCONFIG="$candidate" && break
 done < <(find arch/arm64/configs -maxdepth 3 -type f \( \
@@ -95,20 +100,30 @@ done < <(find arch/arm64/configs -maxdepth 3 -type f \( \
     \) 2>/dev/null | sort)
 
 if [ -z "$DEFCONFIG" ]; then
-    for candidate in arch/arm64/configs/rodin_defconfig arch/arm64/configs/gki_defconfig arch/arm64/configs/defconfig; do
-        [ -f "$candidate" ] && DEFCONFIG="$candidate" && break
+    for candidate in \
+        arch/arm64/configs/rodin_defconfig \
+        arch/arm64/configs/gki_defconfig \
+        arch/arm64/configs/hyperos_defconfig \
+        arch/arm64/configs/defconfig; do
+        if [ -f "$candidate" ]; then
+            DEFCONFIG="$candidate"
+            break
+        fi
     done
 fi
-[ -z "$DEFCONFIG" ] && DEFCONFIG=$(find arch/arm64/configs -maxdepth 2 -name '*defconfig' 2>/dev/null | head -n 1 || true)
+
+if [ -z "$DEFCONFIG" ]; then
+    DEFCONFIG=$(find arch/arm64/configs -maxdepth 2 -type f -name '*defconfig' 2>/dev/null | head -n 1 || true)
+fi
 
 if [ -z "$DEFCONFIG" ] || [ ! -f "$DEFCONFIG" ]; then
-    echo "[-] ERROR: No defconfig found"
+    echo "[-] ERROR: No defconfig found in arch/arm64/configs/"
     exit 1
 fi
 echo ">>> Using defconfig: ${DEFCONFIG}"
+echo "SELECTED_DEFCONFIG=${DEFCONFIG}" >> "${GITHUB_ENV:-/dev/null}" 2>/dev/null || true
 echo "${DEFCONFIG}" > /tmp/selected_defconfig.txt
 
-# === Merge fragment ===
 while IFS= read -r line || [ -n "$line" ]; do
     [[ "$line" =~ ^[[:space:]]*# ]] && continue
     [[ -z "${line// }" ]] && continue
@@ -117,49 +132,32 @@ while IFS= read -r line || [ -n "$line" ]; do
     echo "$line" >> "$DEFCONFIG"
 done < "$TMP_FRAGMENT"
 
-# === LSM ===
 if ! grep -q 'kernelsu' "$DEFCONFIG"; then
     if grep -q '^CONFIG_LSM=' "$DEFCONFIG"; then
         sed -i 's/^CONFIG_LSM="\(.*\)"/CONFIG_LSM="\1,kernelsu"/' "$DEFCONFIG"
     else
         echo 'CONFIG_LSM="landlock,lockdown,yama,integrity,selinux,bpf,kernelsu"' >> "$DEFCONFIG"
     fi
+    echo ">>> Added kernelsu to CONFIG_LSM"
 fi
 
 for req in CONFIG_KALLSYMS CONFIG_KPROBES CONFIG_MODULES; do
     grep -q "^${req}=y" "$DEFCONFIG" || echo "${req}=y" >> "$DEFCONFIG"
 done
 
-# === SUSFS hook fallback ===
-if [ "$INTEGRATE_FINASU" = "true" ]; then
-    if [ -f "fs/susfs.c" ] && [ -f "fs/Makefile" ] && ! grep -q 'susfs\.o' fs/Makefile; then
-        echo 'obj-$(CONFIG_KSU_SUSFS) += susfs.o' >> fs/Makefile
-        echo ">>> Added susfs.o to fs/Makefile (fallback)"
-    fi
-    if ! grep -rqlE '^config KSU_SUSFS[[:space:]]*$' --include='Kconfig*' . 2>/dev/null; then
-        if [ -f "fs/Kconfig" ]; then
-            cat >> fs/Kconfig <<'KCFG'
-
-config KSU_SUSFS
-    bool "KernelSU - SUSFS"
-    default n
-KCFG
-            echo ">>> Added KSU_SUSFS config to fs/Kconfig (fallback)"
-        fi
-    fi
-fi
-
-# === NoMount hook ===
+# Hook NoMount ke fs/Makefile dan fs/Kconfig
 if [ "$ENABLE_NOMOUNT" = "true" ]; then
     if [ -f "fs/Makefile" ] && ! grep -q 'nomount/' fs/Makefile; then
         echo 'obj-$(CONFIG_NOMOUNT) += nomount/' >> fs/Makefile
+        echo ">>> Added NoMount hook to fs/Makefile"
     fi
     if [ -f "fs/Kconfig" ] && ! grep -q 'fs/nomount/Kconfig' fs/Kconfig; then
         echo 'source "fs/nomount/Kconfig"' >> fs/Kconfig
+        echo ">>> Added NoMount hook to fs/Kconfig"
     fi
 fi
 
-# === ABI neutralization ===
+echo ">>> Neutralizing ABI checks & trimming for 6.6..."
 for cfg in build.config.gki.aarch64 build.config.gki build.config.rodin build.config.*; do
     [ -f "$cfg" ] || continue
     sed -i 's/^TRIM_NONLISTED_KMI=.*/TRIM_NONLISTED_KMI=n/' "$cfg" 2>/dev/null || true
@@ -176,7 +174,7 @@ if [ -f "build/kernel/kleaf/impl/kernel.bzl" ]; then
 fi
 
 echo ">>> Injected config summary:"
-grep -E '^(CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_NOMOUNT|CONFIG_TCP_CONG_BBR|CONFIG_LSM|CONFIG_WERROR)=' "$DEFCONFIG" || true
+grep -E '^(CONFIG_KSU|CONFIG_NOMOUNT|CONFIG_TCP_CONG_BBR|CONFIG_TCP_CONG_CAKE|CONFIG_LSM|CONFIG_WERROR)=' "$DEFCONFIG" || true
 
 echo ">>> Kconfig berhasil dikonfigurasi."
 cd - >/dev/null
