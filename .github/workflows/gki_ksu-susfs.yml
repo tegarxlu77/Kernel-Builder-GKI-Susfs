@@ -7,6 +7,7 @@ on:
         description: "Build Name"
         required: true
         type: string
+        default: Kernel-Build
       enable_ksu_susfs:
         description: "Integrate FinaSU with SUSFS?"
         required: false
@@ -16,7 +17,7 @@ on:
         description: "Inject NoMount VFS module"
         required: false
         type: choice
-        default: "No"
+        default: "Stable"
         options:
           - "No"
           - "Stable"
@@ -39,7 +40,7 @@ on:
         description: "Inject Network Optimizations (BBR, CAKE, FastOpen, ECN)"
         required: false
         type: boolean
-        default: false
+        default: true
 
 env:
   KERNEL_REPO: https://github.com/tegarxlu77/RODIN-Kernel.git
