@@ -1,4 +1,4 @@
-name: Universal GKI Kernel Builder CI (RODIN-Kernel + FinaSU + SUSFS)
+name: Universal GKI Kernel Builder CI (RODIN-Kernel + FinaSU)
 run-name: "Build RODIN Kernel: ${{ inputs.build_name }} [${{ github.ref_name }}]"
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ on:
         description: "Build Name"
         required: true
         type: string
-        default: Kernel-Build
+        default: Rodin-Kernel
       enable_ksu_susfs:
         description: "Integrate FinaSU with SUSFS?"
         required: false
@@ -17,7 +17,7 @@ on:
         description: "Inject NoMount VFS module"
         required: false
         type: choice
-        default: "Stable"
+        default: "stable"
         options:
           - "No"
           - "Stable"
@@ -44,7 +44,7 @@ on:
 
 env:
   KERNEL_REPO: https://github.com/tegarxlu77/RODIN-Kernel.git
-  KERNEL_BRANCH: coloros/ksu-susfs
+  KERNEL_BRANCH: hyperos/ksu-susfs
   BASE_VER: "6.6"
   OTA_URL: ${{ inputs.ota_url }}
   FINA_REPO: https://github.com/LyraVoid/FinaSU.git
@@ -105,12 +105,13 @@ jobs:
             libssl-dev libelf-dev libncurses-dev \
             lz4 zstd cpio rsync kmod dwarves \
             device-tree-compiler python3 python3-pyelftools \
-            zip unzip curl git jq patch \
+            zip unzip curl git jq \
             clang lld llvm llvm-tools \
             binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu
           echo ">>> Toolchain versions:"
           clang --version
           ld.lld --version
+          which aarch64-linux-gnu-gcc || true
 
       - name: Clone RODIN-Kernel (6.6 hyperos/normal)
         run: |
@@ -126,6 +127,9 @@ jobs:
             echo ">>> Layout: single-tree (HyperOS / vendor)"
           fi
 
+          echo ">>> Available defconfigs:"
+          find "${TREE_DIR}/arch/arm64/configs" -maxdepth 3 -type f -name '*defconfig*' 2>/dev/null || true
+
           cd "${TREE_DIR}"
           INPUT_R="${{ inputs.custom_uname_r }}"
           INPUT_V="${{ inputs.custom_uname_v }}"
@@ -133,9 +137,11 @@ jobs:
           if [ -n "$INPUT_R" ]; then
             CLEAN_HASH=$(echo "$INPUT_R" | xargs | sed -E 's/^.*-g([0-9a-fA-F]+.*)$/\1/; s/^g([0-9a-fA-F]+)/\1/')
             echo "OFFICIAL_HASH=$CLEAN_HASH" >> "$GITHUB_ENV"
+            echo ">>> [OVERRIDE] Custom Hash: $CLEAN_HASH"
           else
             DEFAULT_HASH=$(git rev-parse --short=12 HEAD)
             echo "OFFICIAL_HASH=$DEFAULT_HASH" >> "$GITHUB_ENV"
+            echo ">>> Default Hash: $DEFAULT_HASH"
           fi
 
           if [ -n "$INPUT_V" ]; then
@@ -146,19 +152,12 @@ jobs:
               CUSTOM_EPOCH=$(date -u -d "$CLEAN_DATE_STR" +%s)
             fi
             echo "OFFICIAL_DATE=$CUSTOM_EPOCH" >> "$GITHUB_ENV"
+            echo ">>> [OVERRIDE] Custom Date Epoch: $CUSTOM_EPOCH"
           else
             DEFAULT_DATE=$(git log -1 --format=%ct)
             echo "OFFICIAL_DATE=$DEFAULT_DATE" >> "$GITHUB_ENV"
+            echo ">>> Default Date Epoch: $DEFAULT_DATE"
           fi
-
-      # ============================================================
-      # STEP BARU: SUSFS Core Patch — harus SEBELUM FinaSU
-      # ============================================================
-      - name: Integrate SUSFS Core (6.6)
-        if: inputs.enable_ksu_susfs == true
-        run: |
-          chmod +x scripts/integrate_susfs_core.sh
-          bash ./scripts/integrate_susfs_core.sh
 
       - name: Integrate FinaSU (Root Manager)
         if: inputs.enable_ksu_susfs == true
@@ -195,11 +194,15 @@ jobs:
             mkdir -p "$NOMOUNT_DIR"
 
             if [ "$NOMOUNT_MODE" = "Canary" ]; then
+              echo ">>> Resolving NoMount Canary run..."
               RUN_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
                 "https://api.github.com/repos/maxsteeel/nomount/actions/workflows/build.yml/runs?branch=dev&status=success&per_page=1")
               CANARY_RUN_ID=$(echo "$RUN_JSON" | jq -r '.workflow_runs[0].id // empty')
               NOMOUNT_REF=$(echo "$RUN_JSON" | jq -r '.workflow_runs[0].head_sha // empty')
-              [ -z "$CANARY_RUN_ID" ] && { echo "[-] Canary run resolution failed"; exit 1; }
+              if [ -z "$CANARY_RUN_ID" ] || [ -z "$NOMOUNT_REF" ]; then
+                echo "[-] Failed to resolve Canary NoMount run"
+                exit 1
+              fi
               echo "NOMOUNT_CANARY_RUN_ID=$CANARY_RUN_ID" >> "$GITHUB_ENV"
             else
               NOMOUNT_REF="master"
@@ -211,9 +214,14 @@ jobs:
               && [ -f "$TMP_NM/Makefile" ]; then
               rm -rf "$NOMOUNT_DIR"
               mv "$TMP_NM" "$NOMOUNT_DIR"
+              echo "  -> Updated fs/nomount from upstream ${NOMOUNT_REF:0:7}"
             else
               rm -rf "$TMP_NM"
-              [ "$NOMOUNT_MODE" = "Canary" ] && { echo "[-] Canary fetch failed"; exit 1; }
+              if [ "$NOMOUNT_MODE" = "Canary" ]; then
+                echo "[-] Canary fetch failed; aborting"
+                exit 1
+              fi
+              echo "[!] Upstream fetch failed; using bundled tools/user_source/fs/nomount"
             fi
 
             if [ -f "$NOMOUNT_DIR/Makefile" ] && ! grep -q -- '-Wno-unused-variable' "$NOMOUNT_DIR/Makefile"; then
@@ -225,6 +233,9 @@ jobs:
           SRC_FILES=($(pwd)/tools/user_source/*)
           if [ ${#SRC_FILES[@]} -gt 0 ]; then
             cp -r "$(pwd)/tools/user_source/"* "${TARGET_TREE}/"
+            echo "  -> Files injected into ${TARGET_TREE}"
+          else
+            echo "  -> No files found in tools/user_source/."
           fi
 
       - name: Apply User Patches
@@ -247,17 +258,19 @@ jobs:
                 if [[ "$filename" == "6.6-"* ]]; then
                   echo "  -> [MATCH] $filename"
                   if ! patch -p1 --no-backup-if-mismatch < "$patch_file"; then
-                    echo "  [!] WARNING: Patch $filename failed. Continuing..."
+                    echo "  [!] WARNING: Patch $filename gagal (konflik). Melanjutkan..."
                   fi
                 elif [[ "$filename" =~ ^[0-9]+\.[0-9]+- ]]; then
                   continue
                 else
                   echo "  -> [GENERIC] $filename"
                   if ! patch -p1 --no-backup-if-mismatch < "$patch_file"; then
-                    echo "  [!] WARNING: Patch $filename failed. Continuing..."
+                    echo "  [!] WARNING: Patch $filename gagal. Melanjutkan..."
                   fi
                 fi
               done
+            else
+              echo ">>> No .patch files found."
             fi
             cd ../..
           fi
@@ -304,24 +317,26 @@ jobs:
       - name: Prepare Final Artifacts
         run: |
           mkdir -p out/final
-          echo -e "KERNEL_REPO=${KERNEL_REPO}\nKERNEL_BRANCH=${KERNEL_BRANCH}\nBASE_VER=6.6\nROOT_MANAGER=FinaSU\nSUSFS=enabled\nTIMESTAMP=$(date -u '+%Y-%m-%d %H:%M:%S UTC')" > out/final/repack_metadata.txt
+          echo -e "KERNEL_REPO=${KERNEL_REPO}\nKERNEL_BRANCH=${KERNEL_BRANCH}\nBASE_VER=6.6\nROOT_MANAGER=FinaSU\nTIMESTAMP=$(date -u '+%Y-%m-%d %H:%M:%S UTC')" > out/final/repack_metadata.txt
           SAFE_BUILD_NAME=$(echo "${{ inputs.build_name }}" | tr ' /' '__')
           AK3_REPO="https://github.com/shoey63/AnyKernel3.git"
           AK3_BRANCH="master"
 
           if [ "${REPACK_ENABLED:-false}" != "true" ]; then
-            echo "ARTIFACT_NAME=FinaSU-6.6-SUSFS-AK3" >> "$GITHUB_ENV"
+            echo ">>> AK3 zip mode"
+            echo "ARTIFACT_NAME=FinaSU-6.6-AK3" >> "$GITHUB_ENV"
             git clone --depth=1 -b "$AK3_BRANCH" "$AK3_REPO" AnyKernel3-Builder
             rm -rf AnyKernel3-Builder/.git AnyKernel3-Builder/README.md AnyKernel3-Builder/*placeholder
             cp -f out/Image AnyKernel3-Builder/
             cp -r AnyKernel3-Builder/* out/final/
           else
+            echo ">>> OTA repack mode"
             echo "ARTIFACT_NAME=${SAFE_BUILD_NAME}" >> "$GITHUB_ENV"
             git clone --depth=1 -b "$AK3_BRANCH" "$AK3_REPO" AnyKernel3-Builder
             rm -rf AnyKernel3-Builder/.git AnyKernel3-Builder/README.md AnyKernel3-Builder/*placeholder
             cp -f out/Image AnyKernel3-Builder/
             cd AnyKernel3-Builder
-            zip -r9 "../out/final/FinaSU-6.6-SUSFS-AK3.zip" *
+            zip -r9 "../out/final/FinaSU-6.6-AK3.zip" *
             cd ..
           fi
           ls -lah out/final/
@@ -343,6 +358,7 @@ jobs:
           if [ "$NOMOUNT_MODE" = "Canary" ]; then
             ARTIFACTS_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
               "https://api.github.com/repos/maxsteeel/nomount/actions/runs/${NOMOUNT_CANARY_RUN_ID}/artifacts")
+            ARTIFACT_NAME=$(echo "$ARTIFACTS_JSON" | jq -r '.artifacts[] | select(.expired == false and (.name | startswith("NoMount-"))) | .name' | head -n 1)
             DOWNLOAD_URL=$(echo "$ARTIFACTS_JSON" | jq -r '.artifacts[] | select(.expired == false and (.name | startswith("NoMount-"))) | .archive_download_url' | head -n 1)
             [ -z "$DOWNLOAD_URL" ] || [ "$DOWNLOAD_URL" = "null" ] && { echo "[-] No valid Canary artifact"; exit 1; }
             curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -o temp_artifact.zip "$DOWNLOAD_URL"
