@@ -43,7 +43,7 @@ on:
 
 env:
   KERNEL_REPO: https://github.com/tegarxlu77/RODIN-Kernel.git
-  KERNEL_BRANCH: hyperos/normal
+  KERNEL_BRANCH: coloros/normal
   BASE_VER: "6.6"
   OTA_URL: ${{ inputs.ota_url }}
   FINA_REPO: https://github.com/LyraVoid/FinaSU.git
